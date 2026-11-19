@@ -137,6 +137,8 @@ function startServerAsChild(): void {
     process.on('exit', () => {
         serverProcess.kill()
     })
+    // Let the CLI reach its exit handler while the hub is still running.
+    serverProcess.unref()
 }
 
 /**

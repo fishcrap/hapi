@@ -2,6 +2,7 @@ import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import type { SessionBootstrapResult } from '@/agent/sessionFactory';
+import { normalizeSessionDisplayTitle } from '@/agent/sessionDisplayRename';
 import type { ApiSessionClient } from '@/api/apiSession';
 import { SESSION_KEEP_ALIVE_INTERVAL_MS } from '@/api/keepAlive';
 import { logger } from '@/ui/logger';
@@ -293,7 +294,10 @@ export class SharedCodexRoot {
         this.projection = new SharedCodexProjection(this.session, threadId, (id, content) => this.queue.committed(id, content),
             undefined, async () => record(await this.client.request('thread/read', { threadId, includeTurns: false })).thread,
             (threadId, item) => this.asyncQuestions.observeItem(threadId, item));
-        this.session.updateMetadata(metadata => ({ ...metadata, codexSessionId: threadId, capabilities: {
+        const nativeTitle = normalizeSessionDisplayTitle(record(response.thread).name);
+        this.session.updateMetadata(metadata => ({ ...metadata,
+            ...(nativeTitle && !metadata.titleLocked && !metadata.name?.trim() ? { name: nativeTitle } : {}),
+            codexSessionId: threadId, capabilities: {
             ...metadata.capabilities, concurrentClients: true, terminal: !this.host.attached,
             // In-place rewind needs a native + hub commit barrier. Do not
             // advertise a destructive operation we cannot make atomic yet.
