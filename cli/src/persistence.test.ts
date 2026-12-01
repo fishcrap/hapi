@@ -23,18 +23,14 @@ vi.mock('@/configuration', () => ({
     },
 }))
 
-import { updateSettings } from './persistence'
+import { readAgentProxyPort, updateSettings } from './persistence'
+
+afterEach(() => {
+    rmSync(join(dir, 'settings.json'), { force: true })
+    rmSync(join(dir, 'settings.json.lock'), { force: true })
+})
 
 describe('updateSettings', () => {
-    afterEach(() => {
-        try {
-            rmSync(join(dir, 'settings.json'), { force: true })
-            rmSync(join(dir, 'settings.json.lock'), { force: true })
-        } catch {
-            // ignore
-        }
-    })
-
     it('rejects corrupt settings.json and leaves the original bytes intact', async () => {
         const settingsFile = join(dir, 'settings.json')
         writeFileSync(settingsFile, '{not-json')
@@ -44,5 +40,24 @@ describe('updateSettings', () => {
         ).rejects.toThrow()
 
         expect(readFileSync(settingsFile, 'utf8')).toBe('{not-json')
+    })
+})
+
+describe('readAgentProxyPort', () => {
+    it('disables the local proxy for absent and null settings', () => {
+        expect(readAgentProxyPort()).toBeUndefined()
+        writeFileSync(join(dir, 'settings.json'), JSON.stringify({ agentProxyPort: null }))
+        expect(readAgentProxyPort()).toBeUndefined()
+    })
+
+    it('reads the port from local settings and preserves it across settings updates', async () => {
+        writeFileSync(join(dir, 'settings.json'), JSON.stringify({ agentProxyPort: 7897 }))
+        await updateSettings(current => ({ ...current, apiUrl: 'http://localhost:3006' }))
+        expect(readAgentProxyPort()).toBe(7897)
+    })
+
+    it('reports an invalid port', () => {
+        writeFileSync(join(dir, 'settings.json'), JSON.stringify({ agentProxyPort: 65536 }))
+        expect(() => readAgentProxyPort()).toThrow('settings.json agentProxyPort')
     })
 })

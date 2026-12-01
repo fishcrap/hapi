@@ -43,15 +43,16 @@ function configuredMode(): AcpTextChunkMode | undefined {
 }
 
 describe('buildAgyAcpEnv proxy configuration', () => {
-    it('uses the default local proxy and bypasses loopback', () => {
+    it('does not add a proxy when none is configured', () => {
         const env = buildAgyAcpEnv({})
-        expect(env.HTTPS_PROXY).toBe('http://127.0.0.1:7897')
-        expect(env.NO_PROXY.split(',')).toContain('127.0.0.1')
+        expect(env.HTTPS_PROXY).toBeUndefined()
+        expect(env.HTTP_PROXY).toBeUndefined()
     })
 
     it('preserves the configured HTTPS proxy', () => {
         const env = buildAgyAcpEnv({ HTTPS_PROXY: 'http://127.0.0.1:8080' })
         expect(env.HTTPS_PROXY).toBe('http://127.0.0.1:8080')
+        expect(env.NO_PROXY.split(',')).toContain('127.0.0.1')
     })
 })
 

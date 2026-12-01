@@ -1,6 +1,6 @@
 import { AcpSdkBackend } from '@/agent/backends/acp';
 import { getAgentLaunchCommand } from '@/agent/agentLaunchCommand';
-import { ensureAgyProxy } from '@/utils/proxyEnv';
+import { ensureAgyProxy } from '@/utils/agentProxyEnv';
 
 /**
  * GEMINI_FORCE_FILE_STORAGE reads the saved OAuth token instead of a flaky

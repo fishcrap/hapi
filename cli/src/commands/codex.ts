@@ -9,7 +9,7 @@ import { CodexCollaborationModeSchema } from '@hapi/protocol/schemas'
 import type { ReasoningEffort } from '@/codex/appServerTypes'
 import { parseReasoningEffortValue } from '@/codex/utils/reasoningEffort'
 import { resolveSharedCodex } from '@/codex/shared/launch'
-import { parseProxyPort } from '@/utils/proxyEnv'
+import { parseProxyPort } from '@/utils/agentProxyEnv'
 
 // Mirror the web /service-tier endpoint's enum so the internal resume spawn
 // path can never seed/persist an unsupported tier string.

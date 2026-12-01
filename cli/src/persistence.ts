@@ -22,6 +22,8 @@ interface Settings {
   apiUrl?: string
   // Extra headers for CLI -> hub requests (priority: env HAPI_EXTRA_HEADERS_JSON > this)
   extraHeaders?: unknown
+  // Optional loopback HTTP proxy for locally spawned Codex and AGY processes.
+  agentProxyPort?: number | null
   // Legacy field name (for migration, read-only)
   serverUrl?: string
 }
@@ -78,6 +80,23 @@ export async function readSettings(): Promise<Settings> {
   } catch {
     return { ...defaultSettings }
   }
+}
+
+/** AGY's synchronous subprocess factories need the current setting at spawn time. */
+export function readAgentProxyPort(): number | undefined {
+    let settings: Settings | null
+    try {
+        settings = JSON.parse(readFileSync(configuration.settingsFile, 'utf8'))
+    } catch {
+        return undefined
+    }
+
+    const port = settings?.agentProxyPort
+    if (port == null) return undefined
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+        throw new Error('settings.json agentProxyPort requires an integer between 1 and 65535')
+    }
+    return port
 }
 
 /** Strict read for locked updates — never treat corrupt/unreadable files as empty. */

@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process'
 import { getAgentLaunchCommand } from '@/agent/agentLaunchCommand'
-import { ensureAgyProxy } from '@/utils/proxyEnv'
+import { ensureAgyProxy } from '@/utils/agentProxyEnv'
 import { AGY_MODEL_LABELS, AGY_MODEL_PRESETS } from '@hapi/protocol'
 import type { AgyModelsResponse } from '@hapi/protocol/apiTypes'
 

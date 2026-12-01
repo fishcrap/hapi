@@ -25,19 +25,31 @@ on execution exit rather than applying the legacy session-end queue sweep.
 
 ## Network proxy
 
-New Codex app-server processes use the HTTP proxy at `127.0.0.1:7897` by
-default. HAPI selects the proxy for that process, and connections to loopback
-addresses go directly.
+HAPI inherits the environment's proxy settings by default. To opt in to a local
+HTTP proxy for Codex and Antigravity on this machine, add `agentProxyPort` to
+`~/.hapi/settings.json` (or `$HAPI_HOME/settings.json`):
+
+```json
+{
+  "agentProxyPort": 7897
+}
+```
+
+Keep the other entries in the file. Remove `agentProxyPort` or set it to `null`
+to disable the local proxy setting. HAPI applies the port to new agent
+processes, including sessions started by the Runner. Connections to loopback
+addresses still go directly.
+
+To override the setting for one Codex execution:
 
 ```bash
-hapi codex --proxy-port 8080
+hapi codex --proxy-port 7897
 hapi codex --no-proxy
 ```
 
-Set `HAPI_CODEX_PROXY_PORT=8080` or `HAPI_CODEX_PROXY_PORT=off` in the Runner's
-environment to select its default for Web-created and resumed sessions. CLI
-flags take precedence over this environment variable. A running execution keeps
-the proxy selected when its app-server started.
+`HAPI_CODEX_PROXY_PORT=8080` or `HAPI_CODEX_PROXY_PORT=off` overrides the
+file for Codex. CLI flags take precedence over the environment override. A
+running execution keeps the proxy selected when its app-server started.
 
 ## Experimental external desktop bridge (macOS)
 

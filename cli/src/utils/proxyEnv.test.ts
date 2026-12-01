@@ -1,5 +1,13 @@
-import { describe, expect, it } from 'vitest';
-import { configureCodexProxy, ensureAgyProxy, ensureLoopbackProxyBypass } from './proxyEnv';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { readAgentProxyPort } from '@/persistence';
+import { configureCodexProxy, ensureAgyProxy } from './agentProxyEnv';
+import { ensureLoopbackProxyBypass } from './proxyEnv';
+
+vi.mock('@/persistence', () => ({ readAgentProxyPort: vi.fn() }));
+
+beforeEach(() => {
+    vi.mocked(readAgentProxyPort).mockReset();
+});
 
 describe('ensureLoopbackProxyBypass', () => {
     it('adds loopback hosts when NO_PROXY is unset', () => {
@@ -36,13 +44,10 @@ describe('ensureLoopbackProxyBypass', () => {
 });
 
 describe('ensureAgyProxy', () => {
-    it('uses the local Clash HTTP proxy by default', () => {
+    it('leaves the environment unchanged when no proxy is configured', () => {
         const env: NodeJS.ProcessEnv = {};
         ensureAgyProxy(env);
-        expect(env.HTTP_PROXY).toBe('http://127.0.0.1:7897');
-        expect(env.HTTPS_PROXY).toBe('http://127.0.0.1:7897');
-        expect(env.ALL_PROXY).toBe('http://127.0.0.1:7897');
-        expect(env.NO_PROXY).toBe('localhost,127.0.0.1,::1');
+        expect(env).toEqual({});
     });
 
     it('preserves an existing proxy and fills the standard variants', () => {
@@ -52,15 +57,37 @@ describe('ensureAgyProxy', () => {
         expect(env.HTTPS_PROXY).toBe('http://127.0.0.1:9000');
         expect(env.ALL_PROXY).toBe('http://127.0.0.1:9000');
         expect(env.http_proxy).toBe('http://127.0.0.1:9000');
+        expect(env.NO_PROXY).toBe('localhost,127.0.0.1,::1');
+    });
+
+    it('uses the local setting for the AGY child', () => {
+        vi.mocked(readAgentProxyPort).mockReturnValue(7897);
+        const env: NodeJS.ProcessEnv = { HTTPS_PROXY: 'http://127.0.0.1:9000', NO_PROXY: '*' };
+        ensureAgyProxy(env);
+        expect(env.HTTPS_PROXY).toBe('http://127.0.0.1:7897');
+        expect(env.NO_PROXY).toBe('localhost,127.0.0.1,::1');
     });
 });
 
 describe('configureCodexProxy', () => {
-    it('uses port 7897 and preserves host-specific exclusions', () => {
+    it('does not set a default proxy', () => {
+        const env: NodeJS.ProcessEnv = {};
+        configureCodexProxy(env);
+        expect(env).toEqual({});
+    });
+
+    it('preserves inherited proxies when no HAPI port is configured', () => {
+        const original = { HAPI_CODEX_PROXY_PORT: ' ', HTTPS_PROXY: 'http://127.0.0.1:9999', NO_PROXY: 'packages.internal' };
+        const env = { ...original };
+        configureCodexProxy(env);
+        expect(env).toEqual(original);
+    });
+
+    it('uses the selected port and preserves host-specific exclusions', () => {
         const env: NodeJS.ProcessEnv = {
             HTTPS_PROXY: 'http://127.0.0.1:9999', http_proxy: 'http://127.0.0.1:8080', no_proxy: '*,packages.internal'
         };
-        configureCodexProxy(env);
+        configureCodexProxy(env, 7897);
         expect(env.HTTPS_PROXY).toBe('http://127.0.0.1:7897');
         expect(env.http_proxy).toBe('http://127.0.0.1:7897');
         expect(env.all_proxy).toBe('http://127.0.0.1:7897');
@@ -68,8 +95,12 @@ describe('configureCodexProxy', () => {
         expect(env.no_proxy).toBe(env.NO_PROXY);
     });
 
-    it('applies the Runner default and lets CLI options override it', () => {
-        const env: NodeJS.ProcessEnv = { HAPI_CODEX_PROXY_PORT: '1080' };
+    it('prefers the CLI option over the environment and then the local setting', () => {
+        vi.mocked(readAgentProxyPort).mockReturnValue(7897);
+        const env: NodeJS.ProcessEnv = {};
+        configureCodexProxy(env);
+        expect(env.HTTP_PROXY).toBe('http://127.0.0.1:7897');
+        env.HAPI_CODEX_PROXY_PORT = '1080';
         configureCodexProxy(env);
         expect(env.HTTP_PROXY).toBe('http://127.0.0.1:1080');
         configureCodexProxy(env, 8888);
@@ -77,6 +108,7 @@ describe('configureCodexProxy', () => {
     });
 
     it.each([undefined, null])('disables inherited proxies with a direct setting (%s)', port => {
+        vi.mocked(readAgentProxyPort).mockReturnValue(8080);
         const env: NodeJS.ProcessEnv = {
             HAPI_CODEX_PROXY_PORT: port === null ? '7897' : 'off', HTTP_PROXY: 'http://127.0.0.1:7897',
             HTTPS_PROXY: 'http://127.0.0.1:7897', ALL_PROXY: 'http://127.0.0.1:7897',

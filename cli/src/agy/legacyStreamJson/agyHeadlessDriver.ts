@@ -20,7 +20,7 @@ import { AgyStreamProcess } from './agyStreamProcess';
 import { sendAgyTranscriptEntry } from './agyTranscript';
 import { AGY_EFFORT_LEVELS, AGY_MODEL_LABELS, splitAgyModelSelection, type AgyEffortLevel } from '@hapi/protocol';
 import { getAgentLaunchCommand } from '@/agent/agentLaunchCommand';
-import { ensureAgyProxy } from '@/utils/proxyEnv';
+import { ensureAgyProxy } from '@/utils/agentProxyEnv';
 
 const AGY_PRINT_TIMEOUT = '30m';
 
