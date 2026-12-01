@@ -24,6 +24,7 @@ interface Settings {
   extraHeaders?: unknown
   // Optional loopback HTTP proxy for locally spawned Codex and AGY processes.
   agentProxyPort?: number | null
+  enableClaudeQuotaProbe?: boolean
   // Legacy field name (for migration, read-only)
   serverUrl?: string
 }

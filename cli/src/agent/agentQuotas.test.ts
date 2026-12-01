@@ -401,16 +401,56 @@ describe('agentQuotas parsers and probes', () => {
 
         const first = await getAgentQuotasResponse({ env: {} })
         expect(first.accounts.map((a) => a.status)).toEqual(['unavailable', 'unavailable', 'unavailable'])
-        expect(availabilitySpy).toHaveBeenCalledTimes(3)
+        expect(availabilitySpy).toHaveBeenCalledTimes(2)
 
         const second = await getAgentQuotasResponse({ env: {} })
         expect(second.fetchedAt).toBe(first.fetchedAt)
-        expect(availabilitySpy).toHaveBeenCalledTimes(3)
+        expect(availabilitySpy).toHaveBeenCalledTimes(2)
 
         recordCodexRateLimitsUpdate({ rateLimits: {} })
         const third = await getAgentQuotasResponse({ env: {} })
-        expect(availabilitySpy).toHaveBeenCalledTimes(6)
+        expect(availabilitySpy).toHaveBeenCalledTimes(4)
         expect(third.accounts).toHaveLength(3)
+    })
+
+    it.each([undefined, false])('skips Claude while refreshing other agents with enableClaudeQuotaProbe=%s', async (enableClaudeQuotaProbe) => {
+        const availabilitySpy = vi.spyOn(agentAvailability, 'getAgentAvailability').mockImplementation((agent) => ({
+            agent,
+            available: agent === 'claude'
+        }))
+        const claudeProbe = vi.fn(async () => ({ account: null, statusRows: new Map<string, string>() }))
+        _setClaudeStatusProbeForTests(claudeProbe)
+
+        const response = await getAgentQuotasResponse({ env: {}, refresh: true, enableClaudeQuotaProbe })
+
+        expect(response.accounts.map(({ agent, status }) => [agent, status])).toEqual([
+            ['codex', 'unavailable'],
+            ['agy', 'unavailable'],
+            ['claude', 'unavailable']
+        ])
+        expect(availabilitySpy.mock.calls.map(([agent]) => agent)).toEqual(['codex', 'agy'])
+        expect(claudeProbe).not.toHaveBeenCalled()
+    })
+
+    it('honors changes to the Claude quota option before the previous response expires', async () => {
+        vi.spyOn(agentAvailability, 'getAgentAvailability').mockImplementation((agent) => ({
+            agent,
+            available: agent === 'claude'
+        }))
+        const claudeProbe = vi.fn(async () => ({
+            account: { email: 'user@example.com', subscriptionType: 'Claude Max' },
+            statusRows: new Map<string, string>()
+        }))
+        _setClaudeStatusProbeForTests(claudeProbe)
+
+        const defaults = await getAgentQuotasResponse({ env: {} })
+        const enabled = await getAgentQuotasResponse({ env: {}, enableClaudeQuotaProbe: true })
+        const disabled = await getAgentQuotasResponse({ env: {}, enableClaudeQuotaProbe: false })
+
+        expect(defaults.accounts.find((account) => account.agent === 'claude')?.status).toBe('unavailable')
+        expect(enabled.accounts.find((account) => account.agent === 'claude')?.status).toBe('ok')
+        expect(disabled.accounts.find((account) => account.agent === 'claude')?.status).toBe('unavailable')
+        expect(claudeProbe).toHaveBeenCalledOnce()
     })
 
     it('handles unavailable status in probeAgyQuota and probeClaudeQuota directly', async () => {
@@ -502,7 +542,7 @@ describe('agentQuotas parsers and probes', () => {
                 ])
             }))
 
-            const first = await getAgentQuotasResponse({ env: runnerEnv })
+            const first = await getAgentQuotasResponse({ env: runnerEnv, enableClaudeQuotaProbe: true })
             const claudeFirst = first.accounts.find((a) => a.agent === 'claude')
             expect(claudeFirst?.status).toBe('ok')
             expect(claudeFirst?.accountLabel).toBe('userA@example.com')
@@ -735,7 +775,8 @@ describe('agentQuotas parsers and probes', () => {
             const response = await getAgentQuotasResponse({
                 env,
                 refresh: true,
-                probeTimeoutMs: 60
+                probeTimeoutMs: 60,
+                enableClaudeQuotaProbe: true
             })
             const elapsed = Date.now() - started
 
