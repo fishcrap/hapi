@@ -63,6 +63,7 @@ export async function runSharedCodex(raw: SharedLaunchOptions): Promise<void> {
         const runtime = await findRuntime(session.id);
         if (runtime) {
             if (options.startedBy === 'runner') throw new Error('Shared session is already running; attach instead of spawning another execution');
+            if (options.proxyPort !== undefined) throw new Error('Stop the active Codex session before restarting it with a different proxy');
             return attachSharedSession(runtime, session.id);
         }
         if (session.active) throw new Error('Existing session is active in another or legacy runtime. Stop it explicitly before cold resume; no hot migration.');

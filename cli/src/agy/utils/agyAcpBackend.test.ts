@@ -18,7 +18,7 @@ vi.mock('@/agent/backends/acp', async () => {
 })
 
 import { AcpMessageHandler, type AcpTextChunkMode } from '@/agent/backends/acp'
-import { createAgyAcpBackend } from './agyAcpBackend'
+import { buildAgyAcpEnv, createAgyAcpBackend } from './agyAcpBackend'
 
 // agy streams agent_message_chunk as pure deltas (verified against agy 1.5.3),
 // so the repeated digit at the chunk boundary must not be read as an overlap.
@@ -41,6 +41,19 @@ function configuredMode(): AcpTextChunkMode | undefined {
     expect(constructorCalls).toHaveLength(1)
     return constructorCalls[0]?.textChunkMode as AcpTextChunkMode | undefined
 }
+
+describe('buildAgyAcpEnv proxy configuration', () => {
+    it('uses the default local proxy and bypasses loopback', () => {
+        const env = buildAgyAcpEnv({})
+        expect(env.HTTPS_PROXY).toBe('http://127.0.0.1:7897')
+        expect(env.NO_PROXY.split(',')).toContain('127.0.0.1')
+    })
+
+    it('preserves the configured HTTPS proxy', () => {
+        const env = buildAgyAcpEnv({ HTTPS_PROXY: 'http://127.0.0.1:8080' })
+        expect(env.HTTPS_PROXY).toBe('http://127.0.0.1:8080')
+    })
+})
 
 describe('createAgyAcpBackend text chunk assembly', () => {
     beforeEach(() => {

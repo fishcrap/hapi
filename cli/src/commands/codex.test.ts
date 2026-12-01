@@ -113,6 +113,34 @@ describe('codexCommand', () => {
         })
     })
 
+    it.each([
+        { flags: ['--proxy-port', '8080'], proxyPort: 8080 },
+        { flags: ['--proxy-port=8080'], proxyPort: 8080 },
+        { flags: ['--no-proxy'], proxyPort: null }
+    ])('consumes the HAPI proxy flags $flags', async ({ flags, proxyPort }) => {
+        await codexCommand.run(createCommandContext(['resume', 'session-123', ...flags]))
+
+        expect(runCodexMock).toHaveBeenCalledWith({ resumeSessionId: 'session-123', proxyPort })
+    })
+
+    it.each([
+        ['--proxy-port', '0'],
+        ['--proxy-port'],
+        ['--proxy-port', '8080', '--no-proxy'],
+        ['--no-proxy', '--proxy-port=8080']
+    ].map(flags => ({ flags })))('rejects invalid proxy flags $flags before setup', async ({ flags }) => {
+        const consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+        const exitSpy = vi.spyOn(process, 'exit').mockImplementation((() => { throw new Error('process.exit') }) as never)
+        try {
+            await expect(codexCommand.run(createCommandContext(flags))).rejects.toThrow('process.exit')
+            expect(initializeTokenMock).not.toHaveBeenCalled()
+            expect(consoleErrorSpy).toHaveBeenCalledWith(expect.any(String), expect.stringContaining('--proxy-port'))
+        } finally {
+            consoleErrorSpy.mockRestore()
+            exitSpy.mockRestore()
+        }
+    })
+
     it('forwards a valid --collaboration-mode to runCodex', async () => {
         await codexCommand.run(createCommandContext(['--started-by', 'runner', '--collaboration-mode', 'plan']))
 

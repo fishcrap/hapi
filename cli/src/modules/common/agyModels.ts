@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process'
 import { getAgentLaunchCommand } from '@/agent/agentLaunchCommand'
+import { ensureAgyProxy } from '@/utils/proxyEnv'
 import { AGY_MODEL_LABELS, AGY_MODEL_PRESETS } from '@hapi/protocol'
 import type { AgyModelsResponse } from '@hapi/protocol/apiTypes'
 
@@ -198,6 +199,7 @@ function checkOutputForAuthError(output: string): string | null {
 //  - SSH_* is stripped so agy doesn't fall into a degraded SSH-session auth path.
 function buildAgyProbeEnv(): NodeJS.ProcessEnv {
     const env: NodeJS.ProcessEnv = { ...process.env, GEMINI_FORCE_FILE_STORAGE: 'true' }
+    ensureAgyProxy(env)
     for (const key of Object.keys(env)) {
         if (key.startsWith('SSH_')) delete env[key]
     }

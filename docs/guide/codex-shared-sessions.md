@@ -23,6 +23,22 @@ has since changed. A compatible runner is required when one is already running.
 Update CLI, Runner and Hub together: the Hub must preserve shared pending input
 on execution exit rather than applying the legacy session-end queue sweep.
 
+## Network proxy
+
+New Codex app-server processes use the HTTP proxy at `127.0.0.1:7897` by
+default. HAPI selects the proxy for that process, and connections to loopback
+addresses go directly.
+
+```bash
+hapi codex --proxy-port 8080
+hapi codex --no-proxy
+```
+
+Set `HAPI_CODEX_PROXY_PORT=8080` or `HAPI_CODEX_PROXY_PORT=off` in the Runner's
+environment to select its default for Web-created and resumed sessions. CLI
+flags take precedence over this environment variable. A running execution keeps
+the proxy selected when its app-server started.
+
 ## Experimental external desktop bridge (macOS)
 
 An **owned** execution (`hapi codex`) and a bridge to a desktop app-server can

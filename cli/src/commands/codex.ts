@@ -9,6 +9,7 @@ import { CodexCollaborationModeSchema } from '@hapi/protocol/schemas'
 import type { ReasoningEffort } from '@/codex/appServerTypes'
 import { parseReasoningEffortValue } from '@/codex/utils/reasoningEffort'
 import { resolveSharedCodex } from '@/codex/shared/launch'
+import { parseProxyPort } from '@/utils/proxyEnv'
 
 // Mirror the web /service-tier endpoint's enum so the internal resume spawn
 // path can never seed/persist an unsupported tier string.
@@ -48,6 +49,7 @@ export const codexCommand: CommandDefinition = {
                 modelReasoningEffort?: ReasoningEffort
                 serviceTier?: string
                 collaborationMode?: 'default' | 'plan'
+                proxyPort?: number | null
             } = {}
             const unknownArgs: string[] = []
             let hasExplicitPermissionMode = false
@@ -76,6 +78,15 @@ export const codexCommand: CommandDefinition = {
                     throw new Error(`Use native codex ${arg} outside HAPI, or /${arg} in an attached terminal`)
                 } else if (arg === '--started-by') {
                     options.startedBy = commandArgs[++i] as 'runner' | 'terminal'
+                } else if (arg === '--proxy-port' || arg.startsWith('--proxy-port=')) {
+                    if (options.proxyPort === null) throw new Error('--proxy-port and --no-proxy cannot be combined')
+                    const value = arg === '--proxy-port' ? commandArgs[++i] : arg.slice('--proxy-port='.length)
+                    options.proxyPort = parseProxyPort(value, '--proxy-port')
+                } else if (arg === '--no-proxy') {
+                    if (options.proxyPort !== undefined && options.proxyPort !== null) {
+                        throw new Error('--proxy-port and --no-proxy cannot be combined')
+                    }
+                    options.proxyPort = null
                 } else if (arg === '--hapi-session-id') {
                     const sessionId = commandArgs[++i]
                     if (!sessionId) {

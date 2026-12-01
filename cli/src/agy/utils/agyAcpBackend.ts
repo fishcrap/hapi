@@ -1,5 +1,6 @@
 import { AcpSdkBackend } from '@/agent/backends/acp';
 import { getAgentLaunchCommand } from '@/agent/agentLaunchCommand';
+import { ensureAgyProxy } from '@/utils/proxyEnv';
 
 /**
  * GEMINI_FORCE_FILE_STORAGE reads the saved OAuth token instead of a flaky
@@ -12,6 +13,7 @@ export function buildAgyAcpEnv(source: NodeJS.ProcessEnv = process.env): Record<
         if (value !== undefined) env[key] = value;
     }
     env.GEMINI_FORCE_FILE_STORAGE = 'true';
+    ensureAgyProxy(env);
     for (const key of ['SSH_CLIENT', 'SSH_CONNECTION', 'SSH_TTY']) {
         delete env[key];
     }

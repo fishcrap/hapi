@@ -53,6 +53,13 @@ describe('shared frontend execution ownership', () => {
         await running; expect(state.run).not.toHaveBeenCalled(); expect(state.kill).not.toHaveBeenCalled();
         expect(state.spawn.mock.calls[0][0]).toBe('/resolved/codex');
     });
+    it('rejects proxy overrides when the existing app-server is still running', async () => {
+        state.existing = true;
+        await expect(runSharedCodex({ existingSessionId: 'sid', workingDirectory: '/work', proxyPort: null }))
+            .rejects.toThrow('Stop the active Codex session');
+        expect(state.run).not.toHaveBeenCalled();
+        expect(state.spawn).not.toHaveBeenCalled();
+    });
     it('uses the ordinary Runner-owned wrapper without spawning a TUI', async () => {
         state.run.mockResolvedValueOnce(undefined);
         await runSharedCodex({ startedBy: 'runner', workingDirectory: '/work' });
