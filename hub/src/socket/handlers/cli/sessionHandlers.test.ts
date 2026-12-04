@@ -49,6 +49,42 @@ it('does not rebroadcast stored messages and retains repeated consumption acknow
     store.close()
 })
 
+it('looks up only durable history and acknowledges new or still-unconsumed messages after persistence', () => {
+    const store = new Store(':memory:')
+    const session = store.sessions.getOrCreateSession('codex-reopen-history', { flavor: 'codex' }, null, 'default')
+    const socket = new FakeSocket()
+    const events: SyncEvent[] = []
+    registerSessionHandlers(socket as unknown as CliSocketWithData, {
+        store, resolveSessionAccess: sid => sid === session.id ? { ok: true, value: session } : { ok: false, reason: 'access-denied' },
+        emitAccessError() {}, onWebappEvent: event => events.push(event)
+    })
+    const user = (localId: string, text: string) => ({ localId, message: { role: 'user', content: { type: 'text', text }, meta: { sentFrom: 'cli' } } })
+    const sid = session.id
+    socket.trigger('message', { sid, ...user('stored', 'history') })
+    socket.trigger('messages-consumed', { sid, localIds: ['stored'] })
+    socket.trigger('message', { sid, ...user('queued', 'accepted input') })
+    const lookup = mock(() => {})
+    socket.trigger('codex-history:lookup', { sid, localIds: ['stored', 'queued', 'missing'] }, lookup)
+    expect(lookup).toHaveBeenCalledWith({ ok: true, committedIds: ['stored'] })
+    socket.trigger('codex-history:lookup', { sid: 'another-session', localIds: ['stored'] }, lookup)
+    expect(lookup).toHaveBeenLastCalledWith({ ok: false })
+
+    events.length = 0
+    const messages = [user('stored', 'ignore duplicate'), user('queued', 'accepted input'), user('missing', 'recovered')]
+    const append = mock((response: unknown) => {
+        expect(response).toEqual({ ok: true })
+        expect(store.messages.getLocalMessageStates(sid, ['stored', 'queued', 'missing'])
+            .every(row => row.invokedAt !== null)).toBe(true)
+    })
+    socket.trigger('codex-history:append', { sid, messages }, append)
+    socket.trigger('codex-history:append', { sid, messages }, append)
+    expect(append).toHaveBeenCalledTimes(2)
+    expect(events.filter(event => event.type === 'message-received')).toHaveLength(1)
+    expect(events.filter(event => event.type === 'messages-consumed')).toHaveLength(1)
+    expect(store.messages.getAllMessages(sid).map(message => message.localId)).toEqual(['stored', 'queued', 'missing'])
+    store.close()
+})
+
 function redundantGoalStatusContent(message: string): unknown {
     return {
         role: 'agent',

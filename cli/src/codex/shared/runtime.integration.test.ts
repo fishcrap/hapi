@@ -31,6 +31,12 @@ class MockSession extends EventEmitter {
     onCancelQueuedMessage() {} onRetryQueuedMessage() {} onReconnect() {}
     sendUserMessage(text: string) { this.messages.push({ user: text }); }
     sendAgentMessage(body: unknown) { this.messages.push(body); }
+    async replayCodexHistory(rows: Parameters<ApiSessionClient['replayCodexHistory']>[0]) {
+        for (const row of rows) {
+            if (row.role === 'agent') this.sendAgentMessage(row.body);
+            else this.sendUserMessage(row.text);
+        }
+    }
     sendSessionEvent(body: unknown) { this.messages.push(body); }
     emitMessagesConsumed(ids: string[]) { this.consumed.push(...ids); }
     emitSteerIndeterminate() {} keepAlive() {} emitSessionReady() {}
