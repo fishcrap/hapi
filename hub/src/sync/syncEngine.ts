@@ -690,6 +690,11 @@ export class SyncEngine {
         return this.machineCache.renameMachine(machineId, displayName)
     }
 
+    /** Bounded transcript tail for internal observers, without queue hydration. */
+    getRecentMessages(sessionId: string, limit: number): DecryptedMessage[] {
+        return this.messageService.getMessages(sessionId, limit)
+    }
+
     getMessagesPage(
         sessionId: string,
         options: {

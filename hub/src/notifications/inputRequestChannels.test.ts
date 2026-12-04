@@ -1,5 +1,5 @@
 import { describe, expect, it, mock } from 'bun:test'
-import type { Session } from '../sync/syncEngine'
+import type { Session, SyncEvent } from '../sync/syncEngine'
 import { Store } from '../store'
 import { FcmNotificationChannel } from '../fcm/fcmNotificationChannel'
 import { AndroidRelayService } from '../fcm/androidRelayService'
@@ -65,7 +65,7 @@ describe('input-request notification channels', () => {
         { visible: true, toastCount: 1, nativeSent: true, delivery: 'native' }
     ])('keeps Web fallback and toast routing for $delivery (visible=$visible, count=$toastCount)', async ({ visible, toastCount, nativeSent, delivery }) => {
         const pushed: PushPayload[] = []
-        const toasts: Array<{ data: { title: string; body: string; sessionId: string; url: string } }> = []
+        const toasts: Array<Extract<SyncEvent, { type: 'toast' }>> = []
         const channel = new PushNotificationChannel({ sendToNamespace: async (namespace: string, payload: PushPayload) => {
             expect(namespace).toBe(session.namespace)
             pushed.push(payload)
@@ -75,11 +75,14 @@ describe('input-request notification channels', () => {
         } } as never, { hasVisibleConnection: () => visible } as never, '')
         await channel.sendPermissionRequest(session, { nativeGate: { sent: nativeSent } })
         expect(pushed).toHaveLength(delivery === 'push' ? 1 : 0)
-        expect(toasts).toHaveLength(visible && !nativeSent ? 1 : 0)
+        // Hidden global web streams now receive the local-notification fallback
+        // too; only the manager's visible delivery count suppresses remote Push.
+        expect(toasts).toHaveLength(!nativeSent ? 1 : 0)
         if (pushed[0]) expect(pushed[0]).toEqual({ title: expected.title, body: expected.body, tag: expected.tag,
             data: { type: 'input-request', sessionId: session.id, requestId: 'request-input', url: expected.url } })
         if (toasts[0]) expect(toasts[0].data).toEqual({ title: expected.title, body: expected.body,
-            sessionId: session.id, url: expected.url })
+            sessionId: session.id, url: expected.url,
+            notificationId: expect.any(String), notificationAt: expect.any(Number) })
     })
 
     it('gives Telegram the same summary with only an Open Session button', () => {
