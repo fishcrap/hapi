@@ -2,6 +2,7 @@ import type { Database } from 'bun:sqlite'
 import { prepareCached } from './statementCache'
 import { bumpSessionDeletionEpoch } from './sessionInvalidation'
 import { randomUUID } from 'node:crypto'
+import { isDeepStrictEqual } from 'node:util'
 import { preserveSessionTitle } from './sessionTitleLock'
 
 import type { StoredSession, VersionedUpdateResult } from './types'
@@ -588,6 +589,13 @@ export function updateSessionMetadata(
                 merged = preserveHubArchiveOnMerged(prior, merged)
             }
 
+            const releasePreallocation = !options?.allowTitleUpdate
+                && !options?.preservePreallocation
+                && isMachineSpawnPreallocatedStub(existing)
+                && !isHubArchivedSessionMetadata(merged)
+            if (!releasePreallocation && existing.metadataVersion === expectedVersion && isDeepStrictEqual(prior, merged)) {
+                return { result: 'success', version: expectedVersion, value: prior }
+            }
             const result = updateVersionedField({
                 db,
                 table: 'sessions',
@@ -617,13 +625,7 @@ export function updateSessionMetadata(
             // sessions are not permanently adoptable (#1911 Overseer Major).
             // Skip when the write was a hub-archive preserve (still archived) —
             // that is refuse-in-place, not live adopt (#1911 M1).
-            if (
-                result.result === 'success'
-                && !options?.allowTitleUpdate
-                && !options?.preservePreallocation
-                && isMachineSpawnPreallocatedStub(existing)
-                && !isHubArchivedSessionMetadata(merged)
-            ) {
+            if (result.result === 'success' && releasePreallocation) {
                 const liveTag = randomUUID()
                 prepareCached(db, `
                     UPDATE sessions

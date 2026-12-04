@@ -413,7 +413,7 @@ export function registerSessionHandlers(socket: CliSocketWithData, deps: Session
             cb({ result: 'error' })
         }
 
-        if (result.result === 'success') {
+        if (result.result === 'success' && result.version !== expectedVersion) {
             const stored = store.sessions.getSession(sid)
             const update = {
                 id: randomUUID(),

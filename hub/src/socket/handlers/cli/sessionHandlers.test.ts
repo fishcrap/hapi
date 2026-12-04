@@ -431,6 +431,43 @@ describe('cli session handlers', () => {
         expect((sessionUpdated.data as { updatedAt?: number }).updatedAt).toBeGreaterThan(0)
     })
 
+    it('acknowledges unchanged metadata without changing session recency or broadcasting', () => {
+        const store = new Store(':memory:')
+        try {
+            const metadata = { path: '/tmp', host: 'example', capabilities: { concurrentClients: true } }
+            const session = store.sessions.getOrCreateSession('unchanged-metadata', metadata, null, 'default')
+            const socket = new FakeSocket()
+            const onWebappEvent = mock()
+            registerSessionHandlers(socket as unknown as CliSocketWithData, {
+                store,
+                resolveSessionAccess: () => ({ ok: true, value: session }),
+                emitAccessError: () => { throw new Error('unexpected access error') },
+                onWebappEvent
+            })
+            const ack = mock()
+            const update = {
+                sid: session.id,
+                expectedVersion: session.metadataVersion,
+                metadata: { capabilities: { concurrentClients: true }, host: 'example', path: '/tmp' }
+            }
+
+            socket.trigger('update-metadata', update, ack)
+            expect(ack).toHaveBeenLastCalledWith({ result: 'success', version: session.metadataVersion, metadata })
+            expect(store.sessions.getSession(session.id)).toMatchObject({
+                updatedAt: session.updatedAt,
+                metadataVersion: session.metadataVersion,
+                seq: session.seq
+            })
+
+            socket.trigger('update-metadata', { ...update, expectedVersion: session.metadataVersion - 1 }, ack)
+            expect(ack).toHaveBeenLastCalledWith({ result: 'version-mismatch', version: session.metadataVersion, metadata })
+            expect(onWebappEvent).not.toHaveBeenCalled()
+            expect(socket.roomEvents).toHaveLength(0)
+        } finally {
+            store.close()
+        }
+    })
+
     it('emits a structured metadata patch on update-metadata RPC (closes second half of #884)', () => {
         const store = new Store(':memory:')
         const session = store.sessions.getOrCreateSession(
