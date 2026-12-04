@@ -223,6 +223,14 @@ describe('RpcGateway no-target diagnostics (tiann/hapi#916)', () => {
         await expect(new RpcGateway(io, registry).killSession('session-1')).rejects.toThrow('publication drain failed')
     })
 
+    it.each([null, {}, { success: false }, { pid: 42 }])('requires a successful KillSession acknowledgement (%j)', async response => {
+        const io = { of: () => ({ sockets: { get: () => ({ timeout: () => ({
+            emitWithAck: async () => JSON.stringify(response)
+        }) }) } }) } as unknown as Server
+        const registry = { getSocketIdForMethod: () => 'socket-1' } as unknown as RpcRegistry
+        await expect(new RpcGateway(io, registry).killSession('session-1')).rejects.toThrow('Session shutdown was not confirmed')
+    })
+
     it('throws RpcTargetMissingError(handler-not-registered) when no socket is registered for the method', async () => {
         const io = {
             of() {
