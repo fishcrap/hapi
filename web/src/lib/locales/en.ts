@@ -841,6 +841,8 @@ export default {
   'chat.asyncQuestions.hint': 'Optional questions. The agent can keep working. Reply here, or dismiss questions you no longer need.',
   'tool.requestUserInput.dismissHint': 'Remove this question without sending an answer or stopping the agent.',
   'tool.requestUserInput.textPlaceholder': 'Type your answer…',
+  'tool.asyncQuestion.sent': 'Answer submitted. Check the message queue for delivery status.',
+  'tool.asyncQuestion.checkFailed': 'Could not check whether this question was already answered. Retry before submitting.',
   'tool.requestUserInput.noteLabel': 'Additional note (optional)',
   'tool.requestUserInput.addNote': 'Add a note',
   'tool.requestUserInput.notePlaceholder': 'Add a note…',

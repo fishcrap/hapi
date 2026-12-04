@@ -839,6 +839,8 @@ export default {
   'chat.asyncQuestions.hint': '这些是可选问题，Agent 可以继续工作。请在这里回复，或忽略不再需要的问题。',
   'tool.requestUserInput.dismissHint': '移除此问题，不发送答案，也不停止 Agent。',
   'tool.requestUserInput.textPlaceholder': '输入您的答案…',
+  'tool.asyncQuestion.sent': '答案已提交，可在消息队列中查看投递状态。',
+  'tool.asyncQuestion.checkFailed': '暂时无法确认是否已经回答，请先重试检查。',
   'tool.requestUserInput.noteLabel': '补充说明（可选）',
   'tool.requestUserInput.addNote': '添加备注',
   'tool.requestUserInput.notePlaceholder': '添加备注…',
