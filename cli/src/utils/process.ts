@@ -36,10 +36,23 @@ export function isProcessAlive(pid: number): boolean {
 
   try {
     process.kill(pid, 0);
-    return true;
   } catch {
     return false;
   }
+
+  if (process.platform === 'linux') {
+    try {
+      const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+      // Linux still answers signal 0 for an unreaped child. The process
+      // name can contain parentheses, so read the state after the last one.
+      const endOfName = stat.lastIndexOf(')');
+      const state = endOfName >= 0 ? stat.slice(endOfName + 1).trimStart().split(/\s+/, 1)[0] : undefined;
+      if (state === 'Z' || state === 'X' || state === 'x') return false;
+    } catch {
+      // Keep the signal probe result when procfs cannot be read.
+    }
+  }
+  return true;
 }
 
 /**
