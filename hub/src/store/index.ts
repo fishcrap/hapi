@@ -136,6 +136,11 @@ export class Store {
         this.db.exec('PRAGMA foreign_keys = ON')
         this.db.exec('PRAGMA busy_timeout = 5000')
         this.initSchema()
+        // Transcript hydration includes scheduled and uncertain inputs. The immediate
+        // delivery index only covers part of this query's predicate.
+        this.db.exec(`CREATE INDEX IF NOT EXISTS idx_messages_uninvoked_local
+            ON messages(session_id, seq)
+            WHERE invoked_at IS NULL AND local_id IS NOT NULL`)
 
         if (dbPath !== ':memory:' && !dbPath.startsWith('file::memory:')) {
             for (const path of [dbPath, `${dbPath}-wal`, `${dbPath}-shm`]) {
