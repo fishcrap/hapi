@@ -727,24 +727,27 @@ if (isReconnect) {
         this.pendingOutboundEvents.push({ emit, retention })
     }
 
-    async replayCodexHistory(rows: readonly CodexHistoryRow[]): Promise<void> {
-        if (rows.length === 0) return
+    async replayCodexHistory(rows: readonly CodexHistoryRow[], shouldStop?: () => boolean): Promise<void> {
+        if (rows.length === 0 || shouldStop?.()) return
         await this.codexHistoryLock.inLock(async () => {
+            if (shouldStop?.()) return
             if (!await this.materialize()) throw new Error('Cannot materialize Codex session for history replay')
             // An ACK can be lost after the Hub commits a batch. Recheck the IDs
             // on retry before sending any content, including after reconnect.
             for (let attempt = 0; attempt < 3; attempt++) {
+                if (shouldStop?.()) return
                 if (this.isClosed()) break
-                if (await this.waitForConnected(CODEX_HISTORY_ACK_TIMEOUT_MS) && await this.replayCodexHistoryOnce(rows)) return
+                if (await this.waitForConnected(CODEX_HISTORY_ACK_TIMEOUT_MS) && await this.replayCodexHistoryOnce(rows, shouldStop)) return
             }
             throw new Error('Codex history replay was not acknowledged')
         })
     }
 
-    private async replayCodexHistoryOnce(rows: readonly CodexHistoryRow[]): Promise<boolean> {
+    private async replayCodexHistoryOnce(rows: readonly CodexHistoryRow[], shouldStop?: () => boolean): Promise<boolean> {
         const byId = new Map(rows.map(row => [row.localId, row]))
         const sid = this.sessionId
         for (const localIds of codexHistoryBatches(byId.keys(), CODEX_HISTORY_LOOKUP_LIMIT, 128 * 1024)) {
+            if (shouldStop?.()) return true
             if (!this.socket.connected) return false
             const lookup = await this.socket.timeout(CODEX_HISTORY_ACK_TIMEOUT_MS)
                 .emitWithAck('codex-history:lookup', { sid, localIds }).catch(() => undefined)
@@ -765,6 +768,7 @@ if (isReconnect) {
             // A single large native item keeps its identity in a batch of its
             // own. Ordinary history stays below the tested upload window.
             for (const messages of codexHistoryBatches(missing, CODEX_HISTORY_APPEND_LIMIT, 64 * 1024)) {
+                if (shouldStop?.()) return true
                 if (!this.socket.connected) return false
                 const append = await this.socket.timeout(CODEX_HISTORY_ACK_TIMEOUT_MS)
                     .emitWithAck('codex-history:append', { sid, messages }).catch(() => undefined)

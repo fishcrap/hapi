@@ -350,16 +350,19 @@ export class SharedCodexProjection {
         this.generation.noteTokenUsage(0);
     }
 
-    async history(thread: unknown, deliver?: (rows: CodexHistoryRow[]) => Promise<void>): Promise<void> {
+    async history(thread: unknown, deliver?: (rows: CodexHistoryRow[]) => Promise<void>, shouldStop?: () => boolean): Promise<void> {
         // Keep history's completion cache separate. A failed upload must be
         // able to convert the same completed items again without clearing live buffers.
         const replay: HistoryReplay | undefined = deliver ? {
             converter: new AppServerEventConverter(), rows: new Map(), agentKeys: new Set(), historyPoints: new Set()
         } : undefined;
+        let settled = false;
         try {
-            await this.projectHistory(thread, replay);
+            await this.projectHistory(thread, replay, shouldStop);
+            if (shouldStop?.()) return;
             if (replay && deliver) {
                 if (replay.rows.size) await deliver([...replay.rows.values()]);
+                if (shouldStop?.()) return;
                 for (const key of replay.agentKeys) this.emitted.add(key);
                 const current = this.session.getMetadata();
                 const changedTurns = [...this.turns].some(([id, turn]) => current?.conversationHistoryTurns?.[id] !== turn);
@@ -378,13 +381,13 @@ export class SharedCodexProjection {
                     });
                 }
             }
-        } catch (error) {
-            if (replay) for (const key of replay.agentKeys) this.emitted.delete(key);
-            throw error;
+            settled = true;
+        } finally {
+            if (!settled && replay) for (const key of replay.agentKeys) this.emitted.delete(key);
         }
     }
 
-    private async projectHistory(thread: unknown, replay?: HistoryReplay): Promise<void> {
+    private async projectHistory(thread: unknown, replay?: HistoryReplay, shouldStop?: () => boolean): Promise<void> {
         if (record(thread).id === this.threadId) this.summaryThread = thread;
         const turns = record(thread).turns;
         if (!Array.isArray(turns)) return;
@@ -394,6 +397,7 @@ export class SharedCodexProjection {
             const turn = record(value);
             if (!Array.isArray(turn.items)) continue;
             for (const item of turn.items) {
+                if (shouldStop?.()) return;
                 const params = { threadId: this.threadId, turnId: turn.id, item };
                 const titleKey = `${string(turn.id) ?? 'thread'}:${record(item).id}`;
                 const pendingTitle = requestedTitle(record(item));

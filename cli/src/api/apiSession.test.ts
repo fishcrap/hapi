@@ -2135,6 +2135,29 @@ describe('ApiSessionClient durable status identity', () => {
 });
 
 describe('ApiSessionClient Codex history replay', () => {
+    it('stops a background replay before sending another batch when the root closes', async () => {
+        socketHarness.sockets.length = 0
+        const client = new ApiSessionClient('token', createSession({ namespace: 'default' }))
+        const socket = socketHarness.sockets[0]!
+        let stopping = false
+        socket.emitWithAckImpl = async event => {
+            if (event === 'codex-history:lookup') return { ok: true, committedIds: [] }
+            expect(event).toBe('codex-history:append')
+            stopping = true
+            return { ok: true }
+        }
+        try {
+            const body = { message: '内容'.repeat(6000) }
+            await client.replayCodexHistory([
+                { localId: 'first', role: 'agent', body },
+                { localId: 'second', role: 'agent', body }
+            ], () => stopping)
+            expect(socket.timeoutEmits.map(call => call.event)).toEqual(['codex-history:lookup', 'codex-history:append'])
+        } finally {
+            client.close()
+        }
+    })
+
     it('skips stored rows, sends one byte-bounded batch at a time and checks persistence after a lost ACK', async () => {
         socketHarness.sockets.length = 0
         const client = new ApiSessionClient('token', createSession({ namespace: 'default' }))

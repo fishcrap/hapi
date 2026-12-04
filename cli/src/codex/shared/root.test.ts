@@ -70,7 +70,7 @@ afterEach(async () => {
 
 async function fixture(opts?: { hubArchived?: boolean; end?: RootHost['end']; create?: RootHost['create'];
     attached?: boolean; beforeSubscribe?: RootHost['beforeSubscribe']; validateHistory?: RootHost['validateHistory']; initialState?: AgentState;
-    resumeSettings?: Record<string, unknown>; nativeTitle?: string; hapiTitle?: string }) {
+    resumeSettings?: Record<string, unknown>; nativeTitle?: string; hapiTitle?: string; configureNative?(client: CodexAppServerClient): void }) {
     const directory = await mkdtemp(join(tmpdir(), 'hapi-shared-root-'));
     let state: AgentState = opts?.initialState ?? { steeringActive: true };
     let metadata: Metadata = { path: directory, host: 'test', flavor: 'codex', name: opts?.hapiTitle };
@@ -114,6 +114,7 @@ async function fixture(opts?: { hubArchived?: boolean; end?: RootHost['end']; cr
         end
     } satisfies RootHost);
     cleanups.push(async () => { await root.close(false); await rm(directory, { recursive: true, force: true }); });
+    opts?.configureNative?.(root.client);
     await root.prepare();
     await root.bind('thread', { model: 'mock', thread: { turns: [], name: opts?.nativeTitle }, ...opts?.resumeSettings }, opts?.attached ?? false);
     const native = root.client as unknown as {
@@ -257,6 +258,47 @@ describe('native readiness after Hub reconnect', () => {
 describe('async question delivery', () => {
     const item = { type: 'agentMessage', id: 'async_call', delivery: 'async', text: 'Which client?',
         questions: [{ title: 'Which client?', options: ['Web', 'Terminal'] }] };
+
+    it('restores active child questions before ready and backfills completed child history afterward', async () => {
+        let finish!: (thread: unknown) => void;
+        const slowHistory = new Promise(resolve => { finish = resolve; });
+        const readCompletedChild = vi.fn(() => slowHistory);
+        const subscribeChild = vi.fn();
+        try {
+            const f = await fixture({ configureNative(client) {
+                const request = client.request.bind(client);
+                vi.spyOn(client, 'request').mockImplementation(async (method, raw) => {
+                    const params = raw as Record<string, unknown>;
+                    if (method === 'thread/list') return { data: [
+                        { id: 'active-child', parentThreadId: 'thread', status: { type: 'active' } },
+                        { id: 'finished-child', parentThreadId: 'thread', status: { type: 'idle' } }
+                    ] };
+                    if (method === 'thread/loaded/list') return { data: ['active-child', 'finished-child'] };
+                    if (method === 'thread/resume') subscribeChild(params.threadId);
+                    if (method === 'thread/read' && params.threadId === 'active-child') {
+                        return { thread: { id: 'active-child', turns: [{ id: 'in-progress', status: 'inProgress', items: [item] }] } };
+                    }
+                    if (method === 'thread/read' && params.threadId === 'finished-child') return readCompletedChild();
+                    return request(method, raw);
+                });
+            } });
+            const question = asyncQuestionsForItem('active-child', item)[0]!;
+            expect(subscribeChild.mock.calls).toEqual([['active-child'], ['finished-child']]);
+            expect(f.state().requests?.[question.id]?.tool).toBe('request_user_input');
+            expect(readCompletedChild).not.toHaveBeenCalled();
+            await f.root.activate();
+            expect(f.sessionReady).toHaveBeenCalledOnce();
+            await vi.waitFor(() => expect(readCompletedChild).toHaveBeenCalledOnce());
+            finish({ thread: { id: 'finished-child', turns: [{ id: 'done', status: 'completed', items: [
+                { type: 'agentMessage', id: 'reply', text: 'Deferred history' }
+            ] }] } });
+            await vi.waitFor(() => expect(f.send).toHaveBeenCalledWith(expect.objectContaining({
+                type: 'agent-run-trace', agentId: 'finished-child', message: expect.objectContaining({ message: 'Deferred history' })
+            }), expect.any(String)));
+        } finally {
+            finish({ thread: { id: 'finished-child', turns: [] } });
+        }
+    });
 
     it.each([false, true])('routes question answers through native user input (active: %s)', async active => {
         const f = await fixture(); await f.root.activate();
