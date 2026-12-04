@@ -90,7 +90,7 @@ async function fixture(opts?: { hubArchived?: boolean; end?: RootHost['end']; cr
         sessionId: 'sid', getMetadata: () => metadata,
         hubArchived: opts?.hubArchived ?? false,
         updateMetadata: (fn: (value: Metadata) => Metadata) => { metadata = fn(metadata); },
-        updateAgentState: updateState, keepAlive() {},
+        updateAgentState: updateState, keepAlive: vi.fn(),
         onUserMessage: (callback: Parameters<ApiSessionClient['onUserMessage']>[0]) => { userMessage = callback; },
         onCancelQueuedMessage() {},
         onRetryQueuedMessage: (callback: Parameters<ApiSessionClient['onRetryQueuedMessage']>[0]) => { retryMessage = callback; },
@@ -233,6 +233,7 @@ describe('externally attached root', () => {
 describe('native readiness after Hub reconnect', () => {
     it('replays readiness only after an activated root revalidates native history', async () => {
         const f = await fixture()
+        expect(f.session.keepAlive).toHaveBeenCalled()
         f.reconnect()
         await vi.waitFor(() => expect(f.state().steeringActive).toBe(false))
         expect(f.sessionReady).not.toHaveBeenCalled()

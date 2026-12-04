@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { randomUUID, randomBytes, createHash } from 'node:crypto';
 import { configuration } from '@/configuration';
 import { bootstrapSession, bootstrapExistingSession } from '@/agent/sessionFactory';
-import { notifyRunnerSessionStarted } from '@/runner/controlClient';
+import { notifyRunnerSessionOwned, notifyRunnerSessionStarted } from '@/runner/controlClient';
 import { getProcessStartMarker, killProcessByChildProcess } from '@/utils/process';
 import { configureCodexProxy } from '@/utils/agentProxyEnv';
 import { logger } from '@/ui/logger';
@@ -227,6 +227,10 @@ export async function runSharedRuntime(options: SharedLaunchOptions, onReady?: (
         await control.request('thread/metadata/update', { threadId, gitInfo: gitInfo(string(record(response.thread).cwd) ?? root.bootstrap.workingDirectory) });
         assertRunning();
         roots.set(threadId, root);
+        if (root.bootstrap.startedBy === 'runner') {
+            await notifyRunnerSessionOwned(root.session.sessionId, root.bootstrap.metadata);
+        }
+        assertRunning();
         await root.bind(threadId, response, subscribe);
         // A thread this runtime created (thread/start) starts from zero
         // cumulative usage: seed before activate() opens the input gates, or
@@ -246,7 +250,11 @@ export async function runSharedRuntime(options: SharedLaunchOptions, onReady?: (
         // without the field strips hostStartMarker, and the runner ignores an
         // untracked runner-started webhook that cannot prove its process
         // generation. The marker therefore comes from the local bootstrap.
-        await notifyRunnerSessionStarted(root.session.sessionId, { ...(root.session.getMetadata() ?? root.bootstrap.metadata), hostStartMarker: root.bootstrap.metadata.hostStartMarker });
+        await notifyRunnerSessionStarted(root.session.sessionId, {
+            ...(root.session.getMetadata() ?? root.bootstrap.metadata),
+            hostPid: root.bootstrap.metadata.hostPid,
+            hostStartMarker: root.bootstrap.metadata.hostStartMarker
+        });
     };
     const create = (method: 'thread/start' | 'thread/fork', params: Record<string, unknown>, parent?: SharedCodexRoot, initialOptions?: SharedLaunchOptions): Promise<SharedCodexRoot> => operation(async () => {
         const root = await prepare(string(params.cwd) ?? launch.cwd, undefined, parent);

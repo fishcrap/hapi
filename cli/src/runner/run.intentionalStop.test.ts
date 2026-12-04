@@ -166,6 +166,28 @@ describe('runner intentional-stop marker cleanup', () => {
         if (!settled) throw new Error(`Spawn ${sessionId} was not confirmed by webhook`)
     }
 
+    it('tracks the verified shared owner before it confirms that Codex can take input', async () => {
+        const child = makeFakeChild(6400)
+        mocks.spawnHappyCLI.mockReturnValue(child)
+        const spawning = handlers.spawnSession({ directory: home, agent: 'codex', existingSessionId: 'recovering-root' })
+        let completed = false
+        void spawning.then(() => { completed = true })
+        await vi.waitFor(() => expect(handlers.getChildren().some(entry => entry.pid === child.pid)).toBe(true))
+        const metadata = {
+            path: home, host: 'localhost', machineId: 'machine', hostPid: child.pid,
+            hostStartMarker: 'generation', startedBy: 'runner', flavor: 'codex', capabilities: { concurrentClients: true },
+        } as const
+        handlers.onHappySessionWebhook('recovering-root', { ...metadata, hostStartMarker: 'previous-generation' }, false)
+        expect(handlers.getChildren().find(entry => entry.pid === child.pid)?.happySessionId).toBeUndefined()
+        handlers.onHappySessionWebhook('recovering-root', metadata, false)
+        expect(handlers.getChildren().find(entry => entry.pid === child.pid)?.happySessionId).toBe('recovering-root')
+        await Promise.resolve()
+        expect(completed).toBe(false)
+        handlers.onHappySessionWebhook('recovering-root', metadata)
+        await expect(spawning).resolves.toEqual({ type: 'success', sessionId: 'recovering-root' })
+        child.emit('exit', 0, null)
+    })
+
     it('reports a reused pid unexpected exit after a stop that returned already_gone', async () => {
         // The process is already dead when the stop runs: the runner reports
         // already_gone without any exit event for it.

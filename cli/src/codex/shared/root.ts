@@ -58,6 +58,7 @@ export class SharedCodexRoot {
     private readonly children = new Map<string, SharedCodexProjection>();
     private readonly ancestry = new Map<string, string | null>();
     private heartbeat?: ReturnType<typeof setInterval>;
+    private activated = false;
     private work: Promise<unknown> = Promise.resolve();
     private notifications = Promise.resolve();
     private currentTurn: string | undefined;
@@ -176,7 +177,7 @@ export class SharedCodexRoot {
         });
         this.session.onReconnect(() => {
             if (!this.threadId || this.closed || this.stopping) return;
-            const wasActivated = Boolean(this.heartbeat);
+            const wasActivated = this.activated;
             // An emitted socket packet is not a durable hub acknowledgement.
             // Replay final native history with stable IDs after every reconnect.
             // The native turn keeps running across a hub-only reconnect, so the
@@ -189,7 +190,7 @@ export class SharedCodexRoot {
                 .then(() => {
                     // Hub restart loses its ephemeral readiness fence. Replay
                     // it only after native revalidation and completed activation.
-                    if (wasActivated && this.heartbeat && !this.closed && !this.stopping && this.client.isInitialized()) this.session.emitSessionReady();
+                    if (wasActivated && !this.closed && !this.stopping && this.client.isInitialized()) this.session.emitSessionReady();
                 })
                 .catch(error => { logger.debug('[Codex shared] hub resync', error); this.failAttached(); });
         });
@@ -282,6 +283,7 @@ export class SharedCodexRoot {
     async bind(threadId: string, response: Record<string, unknown>, subscribe: boolean): Promise<void> {
         if (this.threadId && this.threadId !== threadId) throw new Error('Cannot retarget a shared HAPI session');
         this.threadId = threadId;
+        if (!this.host.attached) this.startHeartbeat();
         this.queue = new SharedCodexQueue(this.client, threadId, join(this.host.directory, `${this.session.sessionId}.queue.json`),
             (ids, steered) => {
                 this.session.emitMessagesConsumed(ids, { steered });
@@ -320,8 +322,17 @@ export class SharedCodexRoot {
         // Restored input cannot run before the cold-resume settings are applied.
         if (!this.host.attached) await this.initialSettings(options);
         if (this.stopping) throw new Error('Codex execution is stopping');
-        this.registerControls(); this.ready();
-        this.heartbeat = setInterval(() => this.alive(), SESSION_KEEP_ALIVE_INTERVAL_MS); this.alive(); this.session.emitSessionReady();
+        this.registerControls(); this.activated = true; this.ready();
+        this.startHeartbeat(); this.session.emitSessionReady();
+    }
+    private startHeartbeat(): void {
+        const send = () => {
+            if (this.stopping || this.closed) return;
+            if (this.activated) this.alive();
+            else this.session.keepAlive(false, undefined, this.settings);
+        };
+        this.heartbeat ??= setInterval(send, SESSION_KEEP_ALIVE_INTERVAL_MS);
+        send();
     }
     private publishSteering(): void {
         this.publishCompaction();
