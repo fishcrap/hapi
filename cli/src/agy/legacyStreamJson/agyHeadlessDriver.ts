@@ -21,6 +21,7 @@ import { sendAgyTranscriptEntry } from './agyTranscript';
 import { AGY_EFFORT_LEVELS, AGY_MODEL_LABELS, splitAgyModelSelection, type AgyEffortLevel } from '@hapi/protocol';
 import { getAgentLaunchCommand } from '@/agent/agentLaunchCommand';
 import { AGY_KEYRING_FAILURE_MESSAGE, agySignInGuidance } from '../agySignIn';
+import { ensureAgyProxy } from '@/utils/agentProxyEnv';
 
 const AGY_PRINT_TIMEOUT = '30m';
 
@@ -75,6 +76,7 @@ export function buildAgyHeadlessArgs(opts: {
  */
 function buildAgySpawnEnv(): NodeJS.ProcessEnv {
     const env: NodeJS.ProcessEnv = { ...process.env, GEMINI_FORCE_FILE_STORAGE: 'true' }
+    ensureAgyProxy(env)
     for (const key of ['SSH_CLIENT', 'SSH_CONNECTION', 'SSH_TTY']) {
         delete env[key]
     }
@@ -121,7 +123,7 @@ export class AgyHeadlessDriver extends RemoteLauncherBase {
     }
 
     protected createDisplay(context: RemoteLauncherDisplayContext): React.ReactElement {
-        return React.createElement(RemoteModeDisplay, context);
+        return React.createElement(RemoteModeDisplay, { ...context, agentLabel: 'Antigravity' });
     }
 
     /**

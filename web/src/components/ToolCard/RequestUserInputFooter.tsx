@@ -15,7 +15,8 @@ import {
     requestUserInputOptions,
     selectRequestUserInputOption,
     type RequestUserInputOption,
-    type RequestUserInputQuestion
+    type RequestUserInputQuestion,
+    type RequestUserInputAnswers
 } from '@/components/ToolCard/requestUserInput'
 import { cn } from '@/lib/utils'
 import { usePlatform } from '@/hooks/usePlatform'
@@ -38,6 +39,8 @@ export function RequestUserInputFooter(props: {
     tool: ChatToolCall
     disabled: boolean
     onDone: () => void
+    submitAnswers?: (answers: RequestUserInputAnswers) => Promise<void>
+    lockAnswers?: boolean
 }) {
     const { t } = useTranslation()
     const { haptic } = usePlatform()
@@ -50,6 +53,7 @@ export function RequestUserInputFooter(props: {
     const [stateByQuestion, setStateByQuestion] = useState<Record<string, QuestionState>>({})
 
     const [loading, setLoading] = useState(false)
+    const answersDisabled = props.disabled || loading || props.lockAnswers === true
     const [error, setError] = useState<string | null>(null)
     const noteRef = useRef<HTMLTextAreaElement>(null)
     const shouldFocusNoteRef = useRef(false)
@@ -77,7 +81,7 @@ export function RequestUserInputFooter(props: {
         noteRef.current.focus()
     })
 
-    if (!permission || permission.status !== 'pending') return null
+    if (!props.submitAnswers && permission?.status !== 'pending') return null
     if (!isRequestUserInputToolName(props.tool.name)) return null
 
     const run = async (action: () => Promise<void>, hapticType: 'success' | 'error') => {
@@ -130,7 +134,12 @@ export function RequestUserInputFooter(props: {
         }
 
         setLoading(true)
-        await run(() => props.api.approvePermission(props.sessionId, permission.id, formattedAnswers), 'success')
+        await run(async () => {
+            if (props.submitAnswers) await props.submitAnswers(formattedAnswers.answers)
+            else if (permission?.status === 'pending') {
+                await props.api.approvePermission(props.sessionId, permission.id, formattedAnswers)
+            }
+        }, 'success')
         setLoading(false)
     }
 
@@ -146,7 +155,7 @@ export function RequestUserInputFooter(props: {
     }
 
     const dismiss = async () => {
-        if (!isAsync || loading) return
+        if (!isAsync || loading || permission?.status !== 'pending') return
         setLoading(true)
         await run(() => props.api.denyPermission(props.sessionId, permission.id), 'success')
         setLoading(false)
@@ -257,7 +266,7 @@ export function RequestUserInputFooter(props: {
                         <textarea
                             value={currentState?.userNote ?? ''}
                             onChange={(e) => updateUserNote(currentQuestion, e.target.value)}
-                            disabled={props.disabled || loading}
+                            disabled={answersDisabled}
                             placeholder={currentQuestion.placeholder ?? t('tool.requestUserInput.textPlaceholder')}
                             className="mt-3 w-full min-h-[88px] resize-y rounded-md border border-[var(--app-border)] bg-[var(--app-bg)] px-3 py-2 text-sm text-[var(--app-fg)] placeholder:text-[var(--app-hint)] focus:outline-none focus:ring-2 focus:ring-[var(--app-button)] focus:border-transparent disabled:opacity-50"
                         />
@@ -272,7 +281,7 @@ export function RequestUserInputFooter(props: {
                                             key={optIdx}
                                             mode={currentQuestion.multiple ? 'multi' : 'single'}
                                             checked={isSelected}
-                                            disabled={props.disabled || loading}
+                                            disabled={answersDisabled}
                                             title={opt.isOther ? t('tool.requestUserInput.otherLabel') : opt.label}
                                             description={opt.isOther ? t('tool.requestUserInput.otherDescription') : opt.description}
                                             markdown
@@ -292,7 +301,7 @@ export function RequestUserInputFooter(props: {
                                         aria-label={t('tool.requestUserInput.noteLabel')}
                                         value={currentState?.userNote ?? ''}
                                         onChange={(e) => updateUserNote(currentQuestion, e.target.value)}
-                                        disabled={props.disabled || loading}
+                                        disabled={answersDisabled}
                                         placeholder={t('tool.requestUserInput.notePlaceholder')}
                                         className="w-full min-h-[60px] resize-y rounded-md border border-[var(--app-border)] bg-[var(--app-bg)] px-3 py-2 text-sm text-[var(--app-fg)] placeholder:text-[var(--app-hint)] focus:outline-none focus:ring-2 focus:ring-[var(--app-button)] focus:border-transparent disabled:opacity-50"
                                     />
@@ -313,14 +322,14 @@ export function RequestUserInputFooter(props: {
                             type="button"
                             variant="secondary"
                             size="sm"
-                            disabled={props.disabled || loading}
+                            disabled={answersDisabled}
                             onClick={() => expandNote(currentQuestion)}
                             className={addNoteButtonClassName}
                         >
                             {t('tool.requestUserInput.addNote')}
                         </Button>
                     ) : null}
-                    {isAsync ? (
+                    {isAsync && !props.submitAnswers ? (
                         <Button
                             type="button"
                             variant="outline"

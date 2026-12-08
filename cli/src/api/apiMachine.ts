@@ -97,6 +97,7 @@ import {
 } from '@hapi/protocol/usageQuery'
 import { UsageQueryService } from '@/usageQuery/service'
 import { getAgentQuotasResponse } from '@/agent/agentQuotas'
+import { readSettings } from '@/persistence'
 
 export { normalizeWindowsDriveRoot } from './machinePathPolicy'
 
@@ -261,7 +262,13 @@ export class ApiMachineClient {
 
         this.rpcHandlerManager.registerHandler<AgentQuotasRequest, AgentQuotasResponse>(
             RPC_METHODS.AgentQuotas,
-            async (params) => await getAgentQuotasResponse({ refresh: params?.refresh === true })
+            async (params) => {
+                const settings = await readSettings()
+                return await getAgentQuotasResponse({
+                    refresh: params?.refresh === true,
+                    enableClaudeQuotaProbe: settings?.enableClaudeQuotaProbe === true
+                })
+            }
         )
 
         this.rpcHandlerManager.registerHandler<PathExistsRequest, PathExistsResponse>(RPC_METHODS.PathExists, async (params) => {

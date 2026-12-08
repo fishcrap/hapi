@@ -371,6 +371,10 @@ Data is stored in `~/.hapi/` (or `$HAPI_HOME`):
 - `runner.state.json` - Runner state (pid, port, version, heartbeat).
 - `logs/` - Log files.
 
+The Runner skips background Claude Code account status and usage checks by
+default. Set `"enableClaudeQuotaProbe": true` in the Runner's `settings.json`
+to enable them. The Runner reads the setting on each quota request.
+
 ## Requirements
 
 - Install and authenticate the agent you want to use. Claude CLI (`claude` on PATH) is required only for `hapi claude`.

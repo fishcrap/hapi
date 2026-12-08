@@ -198,8 +198,13 @@ type PersistedLiveQuotaState = {
     agyUpdatedAt?: number
 }
 
-let cachedResponse: { startedAt: number; expiresAt: number; response: AgentQuotasResponse } | null = null
-let inflightPromise: Promise<AgentQuotasResponse> | null = null
+let cachedResponse: {
+    startedAt: number
+    expiresAt: number
+    enableClaudeQuotaProbe: boolean
+    response: AgentQuotasResponse
+} | null = null
+let inflightProbe: { enableClaudeQuotaProbe: boolean; promise: Promise<AgentQuotasResponse> } | null = null
 const liveClaudeBuckets = new Map<string, LiveClaudeBucketRecord>()
 let liveAgyTierLabel: string | null = null
 let agyErrorUntil = 0
@@ -1263,17 +1268,14 @@ export function _setClaudeStatusProbeForTests(
     claudeStatusProbeOverrideForTests = fn
 }
 
+function unavailableClaudeQuota(updatedAt: number): AgentQuotaAccount {
+    return { agent: 'claude', available: false, status: 'unavailable', buckets: [], updatedAt }
+}
+
 export async function probeClaudeQuota(env: NodeJS.ProcessEnv = process.env): Promise<AgentQuotaAccount> {
     const updatedAt = Date.now()
-    const availability = getAgentAvailability('claude', env)
-    if (!availability.available) {
-        return {
-            agent: 'claude',
-            available: false,
-            status: 'unavailable',
-            buckets: [],
-            updatedAt
-        }
+    if (!getAgentAvailability('claude', env).available) {
+        return unavailableClaudeQuota(updatedAt)
     }
 
     try {
@@ -1399,24 +1401,27 @@ export async function getAgentQuotasResponse(options?: {
     refresh?: boolean
     env?: NodeJS.ProcessEnv
     probeTimeoutMs?: number
+    enableClaudeQuotaProbe?: boolean
 }): Promise<AgentQuotasResponse> {
     const refresh = options?.refresh === true
     const env = options?.env ?? process.env
     const probeTimeoutMs = options?.probeTimeoutMs ?? DEFAULT_PROVIDER_PROBE_TIMEOUT_MS
+    const enableClaudeQuotaProbe = options?.enableClaudeQuotaProbe === true
     const now = Date.now()
     const latestLiveUpdateAt = getLatestLiveQuotaUpdateAt(env)
 
     if (
         !refresh
         && cachedResponse
+        && cachedResponse.enableClaudeQuotaProbe === enableClaudeQuotaProbe
         && cachedResponse.expiresAt > now
         && latestLiveUpdateAt <= cachedResponse.startedAt
     ) {
         return cachedResponse.response
     }
 
-    if (!refresh && inflightPromise) {
-        return await inflightPromise
+    if (!refresh && inflightProbe?.enableClaudeQuotaProbe === enableClaudeQuotaProbe) {
+        return await inflightProbe.promise
     }
 
     const startedAt = Date.now()
@@ -1424,32 +1429,27 @@ export async function getAgentQuotasResponse(options?: {
         const accounts = await Promise.all([
             probeCodexQuota(env, probeTimeoutMs),
             probeAgyQuota(env, { refresh }),
-            probeClaudeQuota(env)
+            enableClaudeQuotaProbe ? probeClaudeQuota(env) : unavailableClaudeQuota(startedAt)
         ])
-        const fetchedAt = Date.now()
-        const response: AgentQuotasResponse = {
-            accounts,
-            fetchedAt
-        }
-        cachedResponse = {
-            startedAt,
-            expiresAt: fetchedAt + CACHE_TTL_MS,
-            response
+        return { accounts, fetchedAt: Date.now() }
+    })().then((response) => {
+        if (inflightProbe?.promise === promise) {
+            cachedResponse = { startedAt, expiresAt: response.fetchedAt + CACHE_TTL_MS, enableClaudeQuotaProbe, response }
         }
         return response
-    })().finally(() => {
-        if (inflightPromise === promise) {
-            inflightPromise = null
+    }).finally(() => {
+        if (inflightProbe?.promise === promise) {
+            inflightProbe = null
         }
     })
 
-    inflightPromise = promise
+    inflightProbe = { enableClaudeQuotaProbe, promise }
     return await promise
 }
 
 export function _resetAgentQuotasCacheForTests(): void {
     cachedResponse = null
-    inflightPromise = null
+    inflightProbe = null
     liveClaudeBuckets.clear()
     liveAgyTierLabel = null
     agyErrorUntil = 0

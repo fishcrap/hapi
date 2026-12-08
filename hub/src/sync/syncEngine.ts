@@ -800,6 +800,11 @@ export class SyncEngine {
         return this.machineCache.renameMachine(machineId, displayName)
     }
 
+    /** Bounded transcript tail for internal observers, without queue hydration. */
+    getRecentMessages(sessionId: string, limit: number): DecryptedMessage[] {
+        return this.messageService.getMessages(sessionId, limit)
+    }
+
     getMessagesPage(
         sessionId: string,
         options: {
@@ -995,7 +1000,8 @@ export class SyncEngine {
             active: reported?.active === true,
             ...(reported ? sessionWork(reported) : { blocked: false, background: false })
         })
-        if (wasThinking && !this.sessionCache.getSession(payload.sid)?.thinking) {
+        if (!wasActive) this.clearConfirmedCodexResume(reported)
+        if (wasThinking && !reported?.thinking) {
             this.titleTurnCompletedIds.add(payload.sid)
             void this.automaticTitleSuggestionService.onTurnCompleted(payload.sid)
         }
@@ -1022,10 +1028,7 @@ export class SyncEngine {
             }
         }
         this.sessionReadyIds.add(payload.sid)
-        if (session?.active && session.metadata?.codexResumePending
-            && session.metadata.codexResumePending.nativeSessionId === session.metadata.codexSessionId) {
-            this.writeCodexResumePending(session.id, session.namespace, undefined)
-        }
+        this.clearConfirmedCodexResume(session)
         if (session?.metadata?.piResumeAttempt) {
             void this.writePiResumeAttempt(payload.sid, session.namespace, null)
                 .then(() => {
@@ -2503,12 +2506,11 @@ export class SyncEngine {
     }
 
     /**
-     * A native fork may be created before its runner child has loaded it. Wait
-     * for the exact persisted native id; Pi additionally requires its
-     * validated `session-ready` event before the fork is visible to callers.
+     * Wait for the Runner to report the expected native session identity.
+     * Callers that depend on native startup also require `session-ready`.
      */
-    private async waitForExactNativeForkBound(
-        childId: string,
+    private async waitForExactNativeSessionBound(
+        sessionId: string,
         expectedNativeSessionId: string,
         metadataKey: 'grokSessionId' | 'piSessionId' | 'opencodeSessionId' | 'codexSessionId',
         requireSessionReady: boolean,
@@ -2516,14 +2518,13 @@ export class SyncEngine {
     ): Promise<boolean> {
         const startedAt = Date.now()
         while (Date.now() - startedAt < timeoutMs) {
-            this.sessionCache.refreshSession(childId)
-            const child = this.sessionCache.getSession(childId)
-            const boundId = child?.metadata?.[metadataKey]
+            const session = this.sessionCache.refreshSession(sessionId)
+            const boundId = session?.metadata?.[metadataKey]
             if (typeof boundId === 'string' && boundId.length > 0) {
                 if (boundId !== expectedNativeSessionId) return false
-                if (!requireSessionReady || this.sessionReadyIds.has(childId)) return true
+                if (!requireSessionReady || this.sessionReadyIds.has(sessionId)) return true
             }
-            if (child && !child.active && Date.now() - startedAt > 5_000) {
+            if (session && !session.active && Date.now() - startedAt > 5_000) {
                 return false
             }
             await new Promise((resolve) => setTimeout(resolve, 250))
@@ -2692,14 +2693,36 @@ export class SyncEngine {
     private async reconcileCodexResume(session: Session): Promise<boolean> {
         const pending = session.metadata?.codexResumePending
         if (!pending) return true
-        if (session.active && this.sessionReadyIds.has(session.id) && session.metadata?.codexSessionId === pending.nativeSessionId) {
-            this.writeCodexResumePending(session.id, session.namespace, undefined)
-            return true
+        if (session.active) {
+            // Another reopen may arrive while the native runtime is still
+            // activating. Keep the live process and wait for its confirmation.
+            return await this.confirmCodexResume(session.id, session.namespace, pending.nativeSessionId)
         }
         const stopped = await this.rpcGateway.stopRunnerSession(pending.machineId, session.id)
         if (stopped !== 'stopped' && stopped !== 'already_gone') return false
         if (this.sessionCache.getSession(session.id)?.active) this.handleSessionEnd({ sid: session.id, time: Date.now(), reason: 'error' })
         this.writeCodexResumePending(session.id, session.namespace, undefined)
+        return true
+    }
+
+    private clearConfirmedCodexResume(session: Session | null | undefined): void {
+        const pending = session?.metadata?.codexResumePending
+        if (session?.active && pending && this.sessionReadyIds.has(session.id)
+            && pending.nativeSessionId === session.metadata?.codexSessionId) {
+            this.writeCodexResumePending(session.id, session.namespace, undefined)
+        }
+    }
+
+    private async confirmCodexResume(sessionId: string, namespace: string, nativeSessionId: string): Promise<boolean> {
+        // Runner's startup webhook follows native activation. Allow a short
+        // interval for the independent Hub socket to deliver its ready event.
+        const bound = await this.waitForExactNativeSessionBound(sessionId, nativeSessionId, 'codexSessionId', true, 15_000)
+        const session = this.sessionCache.getSessionByNamespace(sessionId, namespace)
+        if (!bound || !session?.active || session.metadata?.codexSessionId !== nativeSessionId) return false
+
+        const pending = session.metadata.codexResumePending
+        if (pending && pending.nativeSessionId !== nativeSessionId) return false
+        this.clearConfirmedCodexResume(session)
         return true
     }
 
@@ -2739,7 +2762,7 @@ export class SyncEngine {
             if (child?.active) {
                 if (!attempt.nativeSessionId || child.metadata?.codexSessionId !== attempt.nativeSessionId
                     || child.namespace !== namespace || child.metadata?.forkedFrom !== source.id) throw new Error('Archived fork child binding is unconfirmed')
-                if (!await this.waitForExactNativeForkBound(childId, attempt.nativeSessionId, 'codexSessionId', true, 90_000)
+                if (!await this.waitForExactNativeSessionBound(childId, attempt.nativeSessionId, 'codexSessionId', true, 90_000)
                     || !this.sessionCache.getSession(childId)?.active) throw new Error('Archived fork child native startup is not confirmed')
                 this.setArchivedForkAttempt(source.id, namespace, undefined)
                 return { type: 'success', sessionId: childId }
@@ -3470,7 +3493,7 @@ export class SyncEngine {
             // session if load fails. Do not report success until the child is
             // bound to the exact forked native id.
             if (flavor === 'grok') {
-                const bound = await this.waitForExactNativeForkBound(
+                const bound = await this.waitForExactNativeSessionBound(
                     childId, rpcResult.nativeSessionId, 'grokSessionId', false
                 )
                 if (!bound) {
@@ -3479,7 +3502,7 @@ export class SyncEngine {
             }
 
             if (flavor === 'pi') {
-                const bound = await this.waitForExactNativeForkBound(
+                const bound = await this.waitForExactNativeSessionBound(
                     childId, rpcResult.nativeSessionId, 'piSessionId', true
                 )
                 if (!bound) {
@@ -3491,7 +3514,7 @@ export class SyncEngine {
                 // The CLI seeds opencodeSessionId from the resume id before ACP
                 // initialize, so only the validated session-ready fence proves
                 // the forked native session actually loaded.
-                const bound = await this.waitForExactNativeForkBound(
+                const bound = await this.waitForExactNativeSessionBound(
                     childId, rpcResult.nativeSessionId, 'opencodeSessionId', true
                 )
                 if (!bound) {
@@ -5925,7 +5948,16 @@ export class SyncEngine {
                 }
             }
 
-            const becameActive = await this.waitForSessionActive(spawnResult.sessionId)
+            const codexResumeId = flavor === 'codex' ? resumeToken : undefined
+            if (codexResumeId && !await this.confirmCodexResume(spawnResult.sessionId, namespace, codexResumeId)) {
+                return {
+                    type: 'error',
+                    message: 'Codex resume startup is still unconfirmed',
+                    code: 'resume_failed',
+                    rollbackSafe: false
+                }
+            }
+            const becameActive = Boolean(codexResumeId) || await this.waitForSessionActive(spawnResult.sessionId)
             if (!becameActive) {
                 if (resumedStartingMode === 'pty') {
                     const current = this.sessionCache.getSessionByNamespace(access.sessionId, namespace)

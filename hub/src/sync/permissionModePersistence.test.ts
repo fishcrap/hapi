@@ -143,6 +143,7 @@ describe('permission mode persistence', () => {
                 time: Date.now(),
                 permissionMode: permissionMode as never
             })
+            restartedEngine.handleSessionReady({ sid: session.id, time: Date.now() })
             return { type: 'success', sessionId: session.id }
         }
         ;(restartedEngine as any).rpcGateway.requestSessionConfig = async () => {

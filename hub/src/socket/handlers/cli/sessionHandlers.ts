@@ -1,4 +1,5 @@
 import type { ClientToServerEvents } from '@hapi/protocol'
+import { CODEX_HISTORY_APPEND_LIMIT, CODEX_HISTORY_LOOKUP_LIMIT, CodexHistoryMessageSchema } from '@hapi/protocol'
 import { z } from 'zod'
 import { randomUUID } from 'node:crypto'
 import type { CopilotAgentMode } from '@hapi/protocol'
@@ -69,6 +70,16 @@ const messageSchema = z.object({
     // entry's own `timestamp`. Only honored for agent messages (no localId);
     // see addMessage in messages.ts.
     createdAt: z.number().optional()
+})
+
+const codexHistoryLookupSchema = z.object({
+    sid: z.string(),
+    localIds: z.array(z.string().min(1)).min(1).max(CODEX_HISTORY_LOOKUP_LIMIT)
+})
+
+const codexHistoryAppendSchema = z.object({
+    sid: z.string(),
+    messages: z.array(CodexHistoryMessageSchema).min(1).max(CODEX_HISTORY_APPEND_LIMIT)
 })
 
 const updateMetadataSchema = z.object({
@@ -164,14 +175,7 @@ export function registerSessionHandlers(socket: CliSocketWithData, deps: Session
         }
     })
 
-    socket.on('message', (data: unknown) => {
-        const parsed = messageSchema.safeParse(data)
-        if (!parsed.success) {
-            return
-        }
-
-        const { sid, localId, createdAt } = parsed.data
-        const raw = parsed.data.message
+    function receiveMessage(session: StoredSession, { sid, localId, createdAt, message: raw }: z.infer<typeof messageSchema>): void {
 
         const content = typeof raw === 'string'
             ? (() => {
@@ -182,13 +186,6 @@ export function registerSessionHandlers(socket: CliSocketWithData, deps: Session
                 }
             })()
             : raw
-
-        const sessionAccess = resolveSessionAccess(sid)
-        if (!sessionAccess.ok) {
-            emitAccessError('session', sid, sessionAccess.reason)
-            return
-        }
-        const session = sessionAccess.value
 
         if (isRedundantGoalStatusEventContent(content)) {
             return
@@ -325,6 +322,61 @@ export function registerSessionHandlers(socket: CliSocketWithData, deps: Session
                 ...(msg.contentRevision ? { contentRevision: msg.contentRevision } : {})
             }
         })
+    }
+
+    socket.on('message', (data: unknown) => {
+        const parsed = messageSchema.safeParse(data)
+        if (!parsed.success) return
+        const access = resolveSessionAccess(parsed.data.sid)
+        if (!access.ok) {
+            emitAccessError('session', parsed.data.sid, access.reason)
+            return
+        }
+        receiveMessage(access.value, parsed.data)
+    })
+
+    socket.on('codex-history:lookup', (data, ack) => {
+        if (typeof ack !== 'function') return
+        const parsed = codexHistoryLookupSchema.safeParse(data)
+        if (!parsed.success) return ack({ ok: false })
+        const { sid, localIds } = parsed.data
+        if (!resolveSessionAccess(sid).ok) return ack({ ok: false })
+        try {
+            const committedIds: string[] = []
+            // Bound the per-query number of SQLite parameters independently of the wire batch.
+            for (let offset = 0; offset < localIds.length; offset += 500) {
+                for (const row of store.messages.getLocalMessageStates(sid, localIds.slice(offset, offset + 500))) {
+                    if (row.invokedAt !== null) committedIds.push(row.localId)
+                }
+            }
+            ack({ ok: true, committedIds })
+        } catch (error) {
+            console.error('Codex history lookup failed', error)
+            ack({ ok: false })
+        }
+    })
+
+    socket.on('codex-history:append', (data, ack) => {
+        if (typeof ack !== 'function') return
+        const parsed = codexHistoryAppendSchema.safeParse(data)
+        if (!parsed.success) return ack({ ok: false })
+        const { sid, messages } = parsed.data
+        const access = resolveSessionAccess(sid)
+        if (!access.ok) return ack({ ok: false })
+        try {
+            const ids = messages.map(message => message.localId)
+            const existing = store.messages.getLocalMessageStates(sid, ids)
+            const committed = new Set(existing.filter(row => row.invokedAt !== null).map(row => row.localId))
+            const pending = messages.filter(message => !committed.has(message.localId))
+            for (const message of pending) receiveMessage(access.value, { sid, ...message })
+            if (pending.length > 0) {
+                recordConsumption(access.value, sid, pending.map(message => message.localId), {})
+            }
+            ack({ ok: true })
+        } catch (error) {
+            console.error('Codex history append failed', error)
+            ack({ ok: false })
+        }
     })
 
     const handleUpdateMetadata: UpdateMetadataHandler = (data, cb) => {
@@ -371,7 +423,7 @@ export function registerSessionHandlers(socket: CliSocketWithData, deps: Session
             reply({ result: 'error' })
         }
 
-        if (result.result === 'success') {
+        if (result.result === 'success' && result.version !== expectedVersion) {
             const stored = store.sessions.getSession(sid)
             const update = {
                 id: randomUUID(),
@@ -490,6 +542,20 @@ export function registerSessionHandlers(socket: CliSocketWithData, deps: Session
         onSessionReady?.(data)
     })
 
+    function recordConsumption(session: StoredSession, sid: string, localIds: string[], data: { clearQueuedThinkingGrace?: boolean; steered?: boolean }): void {
+        const invokedAt = Date.now()
+        const sessionUpdatedAt = store.recordMessagesConsumed(sid, localIds, invokedAt, session.namespace)
+        try {
+            onSessionActivity?.(sid, sessionUpdatedAt)
+        } catch (err) {
+            console.error('onSessionActivity failed', err)
+        }
+
+        // Only drop the queued-thinking grace when the CLI explicitly opts in.
+        if (data.clearQueuedThinkingGrace === true) onMessagesConsumed?.(sid)
+        onWebappEvent?.({ type: 'messages-consumed', sessionId: sid, localIds, invokedAt, ...(data.steered === true ? { steered: true } : {}) })
+    }
+
     socket.on('messages-consumed', (data: { sid: string; localIds: string[]; clearQueuedThinkingGrace?: boolean; steered?: boolean }) => {
         if (!data || typeof data.sid !== 'string' || !Array.isArray(data.localIds)) {
             return
@@ -503,39 +569,11 @@ export function registerSessionHandlers(socket: CliSocketWithData, deps: Session
             emitAccessError('session', data.sid, sessionAccess.reason)
             return
         }
-        const invokedAt = Date.now()
-        let sessionUpdatedAt: number
         try {
-            sessionUpdatedAt = store.recordMessagesConsumed(
-                data.sid,
-                localIds,
-                invokedAt,
-                sessionAccess.value.namespace
-            )
+            recordConsumption(sessionAccess.value, data.sid, localIds, data)
         } catch (err) {
             console.error('recordMessagesConsumed failed', err)
-            return
         }
-
-        try {
-            onSessionActivity?.(data.sid, sessionUpdatedAt)
-        } catch (err) {
-            console.error('onSessionActivity failed', err)
-        }
-
-        // Only drop the queued-thinking grace when the CLI explicitly opts in
-        // (synchronous handlers like slash commands that will never send
-        // their own `thinking=true` keepalive). Normal queue drains still
-        // need the grace so the spinner doesn't flicker between the queue
-        // shift and `backend.prompt` start.
-        if (data.clearQueuedThinkingGrace === true) {
-            onMessagesConsumed?.(data.sid)
-        }
-        // Emit only after the DB transaction succeeds. This is an ACK-level
-        // batch contract, so preserve its original timestamp even when IDs are
-        // heterogeneous, replayed, or unknown. `steered` is a live-only signal
-        // (never persisted) that marks mid-turn delivery for the web badge.
-        onWebappEvent?.({ type: 'messages-consumed', sessionId: data.sid, localIds, invokedAt, ...(data.steered === true ? { steered: true } : {}) })
     })
 
     socket.on('messages-indeterminate', (data: { sid: string; localIds: string[] }) => {

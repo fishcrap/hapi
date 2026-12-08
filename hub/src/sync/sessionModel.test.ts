@@ -124,6 +124,9 @@ async function runCodexResumeScenario(
     const capturedResumeSessionIds: Array<string | undefined> = []
     ;(engine as any).rpcGateway.spawnSession = async (...args: Parameters<SyncEngine['spawnSession']>) => {
         capturedResumeSessionIds.push(args[8])
+        const time = Date.now()
+        engine.handleSessionAlive({ sid: session.id, time })
+        engine.handleSessionReady({ sid: session.id, time })
         return { type: 'success', sessionId: session.id }
     }
     ;(engine as any).waitForSessionActive = async () => true
@@ -1732,9 +1735,10 @@ describe('session model', () => {
                 capturedModel = model
                 capturedModelReasoningEffort = modelReasoningEffort
                 capturedEffort = effort
+                engine.handleSessionAlive({ sid: session.id, time: Date.now() })
+                engine.handleSessionReady({ sid: session.id, time: Date.now() })
                 return { type: 'success', sessionId: session.id }
             }
-            ;(engine as any).waitForSessionActive = async () => true
 
             const result = await engine.resumeSession(session.id, 'default')
 
@@ -1789,9 +1793,10 @@ describe('session model', () => {
                 modelReasoningEffort?: string
             ) => {
                 capturedModelReasoningEffort = modelReasoningEffort
+                engine.handleSessionAlive({ sid: session.id, time: Date.now() })
+                engine.handleSessionReady({ sid: session.id, time: Date.now() })
                 return { type: 'success', sessionId: session.id }
             }
-            ;(engine as any).waitForSessionActive = async () => true
 
             const result = await engine.resumeSession(session.id, 'default')
 
@@ -1819,12 +1824,12 @@ describe('session model', () => {
                     path: '/tmp/project',
                     host: 'localhost',
                     machineId: 'machine-1',
-                    flavor: 'codex',
-                    codexSessionId: 'codex-thread-1'
+                    flavor: 'claude',
+                    claudeSessionId: 'claude-thread-1'
                 },
                 null,
                 'default',
-                'gpt-5.4'
+                'sonnet'
             )
             engine.getOrCreateMachine(
                 'machine-1',
@@ -2120,7 +2125,7 @@ describe('session model', () => {
 
         expect(outcome.result).toEqual({ type: 'success', sessionId: outcome.after.id })
         expect(outcome.capturedResumeSessionIds).toEqual([rootThreadId])
-        expect(outcome.after.metadata).toMatchObject({ codexResumePending: { nativeSessionId: rootThreadId } })
+        expect((outcome.after.metadata as { codexResumePending?: unknown } | null)?.codexResumePending).toBeUndefined()
         expect([
             outcome.persistedCodexSessionId,
             outcome.cachedCodexSessionId,
@@ -2129,7 +2134,7 @@ describe('session model', () => {
         ]).toEqual([
             rootThreadId,
             rootThreadId,
-            outcome.before.metadataVersion + 2, // recovered identity + durable startup fence
+            outcome.before.metadataVersion + 3, // recovered identity + startup fence + confirmation
             outcome.before.updatedAt
         ])
     })
@@ -2145,8 +2150,8 @@ describe('session model', () => {
         expect(outcome.result).toEqual({ type: 'success', sessionId: outcome.after.id })
         expect(outcome.capturedResumeSessionIds).toEqual([metadataThreadId])
         expect(outcome.after).toMatchObject({
-            metadata: { codexSessionId: metadataThreadId, codexResumePending: { nativeSessionId: metadataThreadId } },
-            metadataVersion: outcome.before.metadataVersion + 1,
+            metadata: { codexSessionId: metadataThreadId },
+            metadataVersion: outcome.before.metadataVersion + 2,
             updatedAt: outcome.before.updatedAt
         })
     })
@@ -2215,7 +2220,7 @@ describe('session model', () => {
         ]).toEqual([
             concurrentThreadId,
             concurrentThreadId,
-            outcome.before.metadataVersion + 1,
+            outcome.before.metadataVersion + 2,
             outcome.before.updatedAt
         ])
     })
@@ -2242,7 +2247,7 @@ describe('session model', () => {
             outcome.after.updatedAt
         ]).toEqual([
             messageThreadId,
-            outcome.before.metadataVersion + 2,
+            outcome.before.metadataVersion + 3,
             outcome.before.updatedAt
         ])
     })
@@ -2337,9 +2342,10 @@ describe('session model', () => {
                 permissionMode?: string
             ) => {
                 capturedPermissionMode = permissionMode
+                engine.handleSessionAlive({ sid: session.id, time: Date.now() })
+                engine.handleSessionReady({ sid: session.id, time: Date.now() })
                 return { type: 'success', sessionId: session.id }
             }
-            ;(engine as any).waitForSessionActive = async () => true
 
             const result = await engine.resumeSession(session.id, 'default', { permissionMode: 'default' })
 
@@ -2595,6 +2601,7 @@ describe('session model', () => {
                     time: Date.now(),
                     permissionMode: permissionMode as never
                 })
+                engine.handleSessionReady({ sid: spawnedSessionId, time: Date.now() })
                 return { type: 'success', sessionId: spawnedSessionId }
             }
             ;(engine as any).rpcGateway.requestSessionConfig = async () => {
@@ -2609,6 +2616,7 @@ describe('session model', () => {
             expect(configRpcCalls).toBe(0)
             expect(mergeCalls).toBe(1)
             expect(engine.getSession(spawnedSessionId)?.permissionMode).toBe('yolo')
+            expect(engine.getSession(spawnedSessionId)?.metadata?.codexResumePending).toBeUndefined()
             expect(store.sessions.getSession(oldSession.id)).toBeNull()
         } finally {
             engine.stop()
@@ -5134,8 +5142,11 @@ describe('session model', () => {
                 )
                 engine.handleMachineAlive({ machineId: 'machine-1', time: Date.now() })
 
-                ;(engine as any).rpcGateway.spawnSession = async () => ({ type: 'success', sessionId: session.id })
-                ;(engine as any).waitForSessionActive = async () => true
+                ;(engine as any).rpcGateway.spawnSession = async () => {
+                    engine.handleSessionAlive({ sid: session.id, time: Date.now() })
+                    engine.handleSessionReady({ sid: session.id, time: Date.now() })
+                    return { type: 'success', sessionId: session.id }
+                }
 
                 const result = await engine.reopenSession(session.id, 'default')
 

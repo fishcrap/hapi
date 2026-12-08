@@ -10,7 +10,7 @@ import { CodexAppServerClient } from '../codexAppServerClient';
 import { initializeSharedClient } from './launch';
 import { record } from './gateway';
 import { isProcessAlive } from '@/utils/process';
-import { notifyRunnerSessionStarted } from '@/runner/controlClient';
+import { notifyRunnerSessionOwned, notifyRunnerSessionStarted } from '@/runner/controlClient';
 import { asyncQuestionsForItem } from './asyncQuestions';
 import { RPC_METHODS } from '@hapi/protocol/rpcMethods';
 
@@ -31,6 +31,12 @@ class MockSession extends EventEmitter {
     onCancelQueuedMessage() {} onRetryQueuedMessage() {} onReconnect() {}
     sendUserMessage(text: string) { this.messages.push({ user: text }); }
     sendAgentMessage(body: unknown) { this.messages.push(body); }
+    async replayCodexHistory(rows: Parameters<ApiSessionClient['replayCodexHistory']>[0]) {
+        for (const row of rows) {
+            if (row.role === 'agent') this.sendAgentMessage(row.body);
+            else this.sendUserMessage(row.text);
+        }
+    }
     sendSessionEvent(body: unknown) { this.messages.push(body); }
     emitMessagesConsumed(ids: string[]) { this.consumed.push(...ids); }
     emitSteerIndeterminate() {} keepAlive() {} emitSessionReady() {}
@@ -40,16 +46,17 @@ class MockSession extends EventEmitter {
 }
 vi.mock('@/configuration', () => ({ configuration: { get happyHomeDir() { return state.home; }, apiUrl: 'http://mock-hub', cliApiToken: 'test' } }));
 vi.mock('@/ui/logger', () => ({ logger: { debug: (...args: unknown[]) => { if (process.env.HAPI_DEBUG_SHARED_TEST) console.log(...args); }, warn: vi.fn(), info: vi.fn(), debugLargeJson: vi.fn() } }));
-vi.mock('@/agent/sessionFactory', () => ({ bootstrapSession: async (options: { workingDirectory: string; metadataOverrides: Partial<Metadata> }) => {
+vi.mock('@/agent/sessionFactory', () => ({ bootstrapSession: async (options: { workingDirectory: string; startedBy: 'runner' | 'terminal'; metadataOverrides: Partial<Metadata> }) => {
     await state.beforeBootstrap?.();
     const session = new MockSession(options.workingDirectory); session.metadata = { ...session.metadata, ...options.metadataOverrides };
     state.sessions.set(session.sessionId, session);
     // session.getMetadata() is the hub's view; a hub without the field strips
     // hostStartMarker, so only the local bootstrap metadata still carries it.
-    return { session: session as unknown as ApiSessionClient, sessionInfo: { id: session.sessionId, namespace: 'test' }, metadata: { ...session.metadata, hostStartMarker: BOOTSTRAP_START_MARKER },
-        workingDirectory: options.workingDirectory, machineId: 'test', startedBy: 'terminal', api: {} };
+    return { session: session as unknown as ApiSessionClient, sessionInfo: { id: session.sessionId, namespace: 'test' },
+        metadata: { ...session.metadata, startedBy: options.startedBy, hostStartMarker: BOOTSTRAP_START_MARKER },
+        workingDirectory: options.workingDirectory, machineId: 'test', startedBy: options.startedBy, api: {} };
 }, bootstrapExistingSession: vi.fn() }));
-vi.mock('@/runner/controlClient', () => ({ notifyRunnerSessionStarted: vi.fn(async () => ({})) }));
+vi.mock('@/runner/controlClient', () => ({ notifyRunnerSessionOwned: vi.fn(async () => {}), notifyRunnerSessionStarted: vi.fn(async () => ({})) }));
 vi.mock('../utils/buildHapiMcpBridge', () => ({ buildHapiMcpBridge: async () => ({ server: { url: 'http://unused', stop() {} }, mcpServers: {} }) }));
 
 // Explicit opt-in: installed official binary, entirely isolated CODEX_HOME, mock Responses API only.
@@ -224,14 +231,20 @@ describe.skipIf(process.env.HAPI_RUN_SHARED_CODEX_TESTS !== '1')('installed Code
         let ready!: (value: import('./runtime').RuntimeReady) => void;
         const readiness = new Promise<import('./runtime').RuntimeReady>(resolve => { ready = resolve; });
         const abort = new AbortController();
-        const running = runSharedRuntime({ workingDirectory: cwd }, ready, abort.signal);
+        vi.mocked(notifyRunnerSessionOwned).mockClear();
+        vi.mocked(notifyRunnerSessionStarted).mockClear();
+        const running = runSharedRuntime({ workingDirectory: cwd, startedBy: 'runner' }, ready, abort.signal);
         try {
             const { runtime, sessionId } = await Promise.race([readiness, running.then(() => { throw new Error('Runtime stopped before ready'); })]);
             // The runner adopts an untracked runner-started webhook only when the
             // marker proves the process generation (decideUntrackedRunnerWebhook),
             // so the webhook must not depend on the hub echoing the field back.
-            expect(vi.mocked(notifyRunnerSessionStarted)).toHaveBeenCalledWith(sessionId,
-                expect.objectContaining({ codexSessionId: runtime.sessions[sessionId].threadId, hostStartMarker: BOOTSTRAP_START_MARKER }));
+            expect(notifyRunnerSessionOwned).toHaveBeenCalledWith(sessionId,
+                expect.objectContaining({ hostPid: process.pid, hostStartMarker: BOOTSTRAP_START_MARKER }));
+            expect(notifyRunnerSessionStarted).toHaveBeenCalledWith(sessionId,
+                expect.objectContaining({ codexSessionId: runtime.sessions[sessionId].threadId, hostPid: process.pid, hostStartMarker: BOOTSTRAP_START_MARKER }));
+            expect(vi.mocked(notifyRunnerSessionOwned).mock.invocationCallOrder[0])
+                .toBeLessThan(vi.mocked(notifyRunnerSessionStarted).mock.invocationCallOrder[0]!);
         } finally { abort.abort(); await running.catch(() => {}); await rm(home, { recursive: true, force: true, maxRetries: 3 }); }
     }, 30_000);
     it('binds empty roots, exchanges messages, isolates /new, and archives only the selected root', async () => {

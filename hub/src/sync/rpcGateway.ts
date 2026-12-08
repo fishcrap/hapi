@@ -238,11 +238,10 @@ export class RpcGateway {
             method = getSessionStopPreparationMethod(options.expectedMachineId, options.expectedPid)
         }
         const result = await this.sessionRpc(sessionId, method, options)
-        if (result && typeof result === 'object' && ('error' in result || ('success' in result && result.success === false))) {
-            throw new Error(typeof (result as { error?: unknown }).error === 'string'
-                ? (result as { error: string }).error : 'Session shutdown was not confirmed')
+        if (!result || typeof result !== 'object' || 'error' in result || !('success' in result) || result.success !== true) {
+            const detail = result && typeof result === 'object' && 'error' in result ? result.error : undefined
+            throw new Error(typeof detail === 'string' ? detail : 'Session shutdown was not confirmed')
         }
-        if (!result || typeof result !== 'object') return {}
         const pid = (result as { pid?: unknown }).pid
         const processStartMarker = (result as { processStartMarker?: unknown }).processStartMarker
         const preparationLease = (result as { preparationLease?: SessionStopPreparationLease }).preparationLease

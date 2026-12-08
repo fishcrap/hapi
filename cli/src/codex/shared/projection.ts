@@ -1,7 +1,7 @@
 import { CodexRoundDuration } from '../utils/roundDuration';
 import { CodexGenerationLedger } from '../utils/codexGenerationLedger';
 import { createHash } from 'node:crypto';
-import type { ApiSessionClient } from '@/api/apiSession';
+import type { ApiSessionClient, CodexHistoryRow } from '@/api/apiSession';
 import { normalizeSessionDisplayTitle } from '@/agent/sessionDisplayRename';
 import { registerGeneratedImageFromPath } from '@/modules/common/generatedImages';
 import { AppServerEventConverter } from '../utils/appServerEventConverter';
@@ -50,6 +50,13 @@ function turnTimestamp(value: unknown): number | undefined {
 }
 
 /** Canonical V2 stream only. Stable message IDs also deduplicate snapshot replay at the hub. */
+type HistoryReplay = {
+    converter: AppServerEventConverter;
+    rows: Map<string, CodexHistoryRow>;
+    agentKeys: Set<string>;
+    historyPoints: Set<string>;
+};
+
 export class SharedCodexProjection {
     private converter = new AppServerEventConverter();
     private readonly roundDuration = new CodexRoundDuration();
@@ -88,14 +95,20 @@ export class SharedCodexProjection {
      * resumed turn re-announces itself and re-measures from its own start.
      */
     resetAfterHubReconnect(): void { this.converter = new AppServerEventConverter(); this.emitted.clear(); }
-    private send(body: Record<string, unknown>, key: string): void {
+    private send(body: Record<string, unknown>, key: string, replay?: HistoryReplay): void {
         if (this.emitted.has(key)) return;
         this.emitted.add(key);
         const id = `codex:${this.threadId}:${key}`;
-        this.session.sendAgentMessage(this.parentThreadId && !String(body.type).startsWith('agent-run-') ? {
+        const message = this.parentThreadId && !String(body.type).startsWith('agent-run-') ? {
             type: 'agent-run-trace', agentId: this.threadId, cardId: `codex-agent:${this.threadId}`, message: { ...body, id }, id,
             scope: { role: 'child', threadId: this.threadId, parentThreadId: this.parentThreadId }, scope_role: 'child'
-        } : { ...body, id }, id);
+        } : { ...body, id };
+        if (replay) {
+            replay.agentKeys.add(key);
+            replay.rows.set(id, { localId: id, role: 'agent', body: message });
+        } else {
+            this.session.sendAgentMessage(message, id);
+        }
     }
 
     private projectChildLifecycle(method: 'turn/started' | 'turn/completed', turn: Record<string, unknown>, turnId: string | undefined, fromHistory: boolean): void {
@@ -170,14 +183,14 @@ export class SharedCodexProjection {
         }
     }
 
-    private async project(method: string, params: unknown, modelAtReceipt?: string, fromHistory = false, receivedAt = Date.now()): Promise<void> {
+    private async project(method: string, params: unknown, modelAtReceipt?: string, fromHistory = false, receivedAt = Date.now(), replay?: HistoryReplay): Promise<void> {
         if (method.startsWith('codex/event/')) return;
         const p = record(params);
         const item = record(p.item);
         const turnId = string(p.turnId) ?? string(record(p.turn).id);
         const send = (body: Record<string, unknown>, key: string) => this.send({
             ...body, ...(turnId ? { turn_id: turnId } : {})
-        }, key);
+        }, key, replay);
         const asyncQuestions = asyncQuestionsForItem(this.threadId, item);
         if (asyncQuestions.length) {
             if (method === 'item/completed') {
@@ -208,19 +221,25 @@ export class SharedCodexProjection {
                     const text = inputText(member.input);
                     const replies = asyncQuestionReplies(text);
                     const displayText = replies.length ? replies.map(reply => [reply.question, reply.answer].filter(Boolean).join('\n')).join('\n\n') : text;
-                    if (displayText) this.session.sendUserMessage(displayText, undefined, member.id);
-                    this.session.updateMetadata(metadata => ({ ...metadata, conversationHistoryTurns: Object.fromEntries(this.turns),
-                        ...(turnId && (!firstInTurn || firstInTurn === member.id) ? {
-                            conversationHistoryPoints: { ...metadata.conversationHistoryPoints, [member.id]: true }
-                        } : {})
-                    }));
+                    const isHistoryPoint = turnId && (!firstInTurn || firstInTurn === member.id);
+                    if (replay) {
+                        if (displayText && !replay.rows.has(member.id)) {
+                            replay.rows.set(member.id, { localId: member.id, role: 'user', text: displayText });
+                        }
+                        if (isHistoryPoint) replay.historyPoints.add(member.id);
+                    } else {
+                        if (displayText) this.session.sendUserMessage(displayText, undefined, member.id);
+                        this.session.updateMetadata(metadata => ({ ...metadata, conversationHistoryTurns: Object.fromEntries(this.turns),
+                            ...(isHistoryPoint ? { conversationHistoryPoints: { ...metadata.conversationHistoryPoints, [member.id]: true } } : {})
+                        }));
+                    }
                 }
             }
         }
         if (this.parentThreadId && (method === 'turn/started' || method === 'turn/completed')) {
             this.projectChildLifecycle(method, record(p.turn), turnId, fromHistory);
         }
-        const events = this.converter.handleNotification(method, params);
+        const events = (replay?.converter ?? this.converter).handleNotification(method, params);
         // Only a live root-turn feed reaches the generation ledger: history
         // replays re-project old items, and child threads summarize nowhere.
         const liveRound = !fromHistory && !this.parentThreadId;
@@ -375,7 +394,45 @@ export class SharedCodexProjection {
         this.generation.noteTokenUsage(0);
     }
 
-    async history(thread: unknown, replayChildLifecycle = true): Promise<void> {
+    async history(thread: unknown, deliver?: (rows: CodexHistoryRow[]) => Promise<void>, shouldStop?: () => boolean, replayChildLifecycle = true): Promise<void> {
+        // Keep history's completion cache separate. A failed upload must be
+        // able to convert the same completed items again without clearing live buffers.
+        const replay: HistoryReplay | undefined = deliver ? {
+            converter: new AppServerEventConverter(), rows: new Map(), agentKeys: new Set(), historyPoints: new Set()
+        } : undefined;
+        let settled = false;
+        try {
+            await this.projectHistory(thread, replay, shouldStop);
+            if (shouldStop?.()) return;
+            if (replay && deliver) {
+                if (replay.rows.size) await deliver([...replay.rows.values()]);
+                if (shouldStop?.()) return;
+                for (const key of replay.agentKeys) this.emitted.add(key);
+                const current = this.session.getMetadata();
+                const changedTurns = [...this.turns].some(([id, turn]) => current?.conversationHistoryTurns?.[id] !== turn);
+                const changedPoints = [...replay.historyPoints].some(id => !current?.conversationHistoryPoints?.[id]);
+                if (changedTurns || changedPoints) {
+                    this.session.updateMetadata(metadata => {
+                        const turnsChanged = [...this.turns].some(([id, turn]) => metadata.conversationHistoryTurns?.[id] !== turn);
+                        const missingPoints = [...replay.historyPoints].filter(id => !metadata.conversationHistoryPoints?.[id]);
+                        if (!turnsChanged && !missingPoints.length) return metadata;
+                        return { ...metadata,
+                            conversationHistoryTurns: Object.fromEntries(this.turns),
+                            ...(missingPoints.length ? { conversationHistoryPoints: {
+                                ...metadata.conversationHistoryPoints,
+                                ...Object.fromEntries(missingPoints.map(id => [id, true]))
+                            } } : {}) };
+                    });
+                }
+            }
+            settled = true;
+            if (replayChildLifecycle) await this.recoverChildLifecycle(thread);
+        } finally {
+            if (!settled && replay) for (const key of replay.agentKeys) this.emitted.delete(key);
+        }
+    }
+
+    private async projectHistory(thread: unknown, replay?: HistoryReplay, shouldStop?: () => boolean): Promise<void> {
         if (record(thread).id === this.threadId) this.summaryThread = thread;
         const turns = record(thread).turns;
         if (!Array.isArray(turns)) return;
@@ -391,13 +448,14 @@ export class SharedCodexProjection {
             // The legacy launcher already stored this turn without stable ids (#2086).
             if (stored?.includes(string(turn.id) ?? '')) continue;
             for (const item of turn.items) {
+                if (shouldStop?.()) return;
                 const params = { threadId: this.threadId, turnId: turn.id, item };
                 const titleKey = `${string(turn.id) ?? 'thread'}:${record(item).id}`;
                 const pendingTitle = requestedTitle(record(item));
                 if (!this.parentThreadId && string(record(item).id) && pendingTitle && !this.completedTitles.has(titleKey)) {
                     this.pendingTitles.set(titleKey, pendingTitle);
                 }
-                await this.project('item/started', params, undefined, true);
+                await this.project('item/started', params, undefined, true, undefined, replay);
                 // Active snapshots can contain partial assistant text. Do not
                 // settle it under the final stable id and suppress completion.
                 if (turn.status !== 'inProgress' || record(item).status === 'completed' || record(item).type === 'userMessage'
@@ -410,26 +468,11 @@ export class SharedCodexProjection {
                         }
                         this.pendingTitles.delete(titleKey);
                     }
-                    await this.project('item/completed', params, undefined, true);
+                    await this.project('item/completed', params, undefined, true, undefined, replay);
+                } else if (replay) {
+                    // Keep the start metadata needed by a later live completion.
+                    this.converter.handleNotification('item/started', params);
                 }
-            }
-        }
-        // Trace replay creates an agent card even when its engine is unloaded.
-        // Restore the latest active/terminal state without overriding newer live events.
-        if (replayChildLifecycle && this.parentThreadId) {
-            const last = record(turns.at(-1));
-            const lastId = string(last.id);
-            // A snapshot containing the observed turn is at least as recent as
-            // that turn's start. An absent ID means newer work has already arrived.
-            const includesCurrent = !this.latestChildTurnId || turns.some(turn => record(turn).id === this.latestChildTurnId);
-            // Do not re-emit lifecycle updates for a legacy turn already skipped above (#2086).
-            if (includesCurrent && lastId && !stored?.includes(lastId) && ['inProgress', 'completed', 'failed', 'interrupted'].includes(String(last.status))) {
-                for (const previous of turns.slice(0, -1)) {
-                    const id = string(record(previous).id);
-                    if (id) this.supersededChildTurns.add(id);
-                }
-                await this.project(last.status === 'inProgress' ? 'turn/started' : 'turn/completed',
-                    { threadId: this.threadId, turn: last }, undefined, true);
             }
         }
         // Repair sessions created while remote title projection was missing.
@@ -445,6 +488,29 @@ export class SharedCodexProjection {
                 if (!normalized) return metadata;
                 return { ...metadata, name: normalized };
             });
+        }
+    }
+
+    async recoverChildLifecycle(thread: unknown): Promise<void> {
+        if (!this.parentThreadId) return;
+        const turns = record(thread).turns;
+        if (!Array.isArray(turns)) return;
+        const legacy = this.session.getMetadata()?.codexLegacyTurns;
+        if (legacy && !legacy[this.parentThreadId]) return;
+        const stored = legacy?.[this.threadId];
+        const last = record(turns.at(-1));
+        const lastId = string(last.id);
+        // A snapshot containing the observed turn is at least as recent as
+        // that turn's start. An absent ID means newer work has already arrived.
+        const includesCurrent = !this.latestChildTurnId || turns.some(turn => record(turn).id === this.latestChildTurnId);
+        // Do not re-emit lifecycle updates for a legacy turn already skipped above (#2086).
+        if (includesCurrent && lastId && !stored?.includes(lastId) && ['inProgress', 'completed', 'failed', 'interrupted'].includes(String(last.status))) {
+            for (const previous of turns.slice(0, -1)) {
+                const id = string(record(previous).id);
+                if (id) this.supersededChildTurns.add(id);
+            }
+            await this.project(last.status === 'inProgress' ? 'turn/started' : 'turn/completed',
+                { threadId: this.threadId, turn: last }, undefined, true);
         }
     }
 }

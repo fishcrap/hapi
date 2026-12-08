@@ -41,6 +41,64 @@ function fixture() {
 }
 
 describe('archived Codex fork coordination', () => {
+    it('waits for native readiness before reporting a Codex reopen as successful', async () => {
+        const f = fixture()
+        let notifySpawned!: () => void
+        const spawned = new Promise<void>(resolve => { notifySpawned = resolve })
+        f.rpc.spawnSession = async (...args) => {
+            const id = args[12]!
+            f.engine.handleSessionAlive({ sid: id, time: Date.now(), mode: 'remote' })
+            notifySpawned()
+            return { type: 'success', sessionId: id }
+        }
+        const reopening = f.engine.reopenSession(f.source.id, 'ns')
+        try {
+            await spawned
+            expect(await Promise.race([reopening.then(() => true), Bun.sleep(25).then(() => false)])).toBe(false)
+            expect(f.engine.getSession(f.source.id)?.metadata?.codexResumePending).toBeDefined()
+            f.engine.handleSessionReady({ sid: f.source.id, time: Date.now() })
+            expect(await reopening).toMatchObject({ type: 'success', sessionId: f.source.id })
+            expect(f.engine.getSession(f.source.id)?.metadata?.codexResumePending).toBeUndefined()
+        } finally {
+            f.engine.handleSessionReady({ sid: f.source.id, time: Date.now() })
+            await reopening
+            f.engine.stop()
+        }
+    })
+
+    it('keeps a live Codex process while a retry waits for confirmation', async () => {
+        const f = fixture()
+        try {
+            f.rpc.spawnSession = async () => ({ type: 'error', message: 'startup unconfirmed' })
+            expect((await f.engine.reopenSession(f.source.id, 'ns')).type).toBe('error')
+            f.engine.handleSessionAlive({ sid: f.source.id, time: Date.now(), mode: 'remote' })
+            f.rpc.stopRunnerSession = async () => { throw new Error('Reopen must keep the active process') }
+
+            const reopening = f.engine.reopenSession(f.source.id, 'ns')
+            await Bun.sleep(25)
+            f.engine.handleSessionReady({ sid: f.source.id, time: Date.now() })
+            expect(await reopening).toMatchObject({ type: 'success', sessionId: f.source.id })
+            expect(f.engine.getSession(f.source.id)?.metadata?.codexResumePending).toBeUndefined()
+        } finally {
+            f.engine.stop()
+        }
+    })
+
+    it('clears the Codex resume fence when the heartbeat arrives after native readiness', async () => {
+        const f = fixture()
+        try {
+            f.rpc.spawnSession = async () => ({ type: 'error', message: 'startup unconfirmed' })
+            expect((await f.engine.reopenSession(f.source.id, 'ns')).type).toBe('error')
+
+            f.engine.handleSessionReady({ sid: f.source.id, time: Date.now() })
+            expect(f.engine.getSession(f.source.id)?.metadata?.codexResumePending).toBeDefined()
+            f.engine.handleSessionAlive({ sid: f.source.id, time: Date.now(), mode: 'remote' })
+            expect(f.engine.getSession(f.source.id)?.metadata?.codexResumePending).toBeUndefined()
+        } finally {
+            f.engine.stop()
+        }
+    })
+
     it('refuses local resume discovery of a CLI-archived source while its fork child is starting', async () => {
         const f = fixture()
         let entered!: () => void

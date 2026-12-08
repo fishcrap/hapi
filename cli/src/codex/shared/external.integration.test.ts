@@ -33,6 +33,12 @@ class BridgeSession extends EventEmitter {
     onUserMessage(fn: BridgeSession['user']) { this.user = fn; }
     onCancelQueuedMessage() {} onRetryQueuedMessage() {} onReconnect() {}
     sendAgentMessage(body: unknown, id?: string) { if (!id || !this.seen.has(id)) this.messages.push(body); if (id) this.seen.add(id); }
+    async replayCodexHistory(rows: Parameters<ApiSessionClient['replayCodexHistory']>[0]) {
+        for (const row of rows) {
+            if (row.role === 'agent') this.sendAgentMessage(row.body, row.localId);
+            else this.sendUserMessage(row.text);
+        }
+    }
     sendUserMessage(text: string) { this.messages.push({ user: text }); }
     sendSessionEvent() {} emitMessagesConsumed() {} emitSteerIndeterminate() {} syncNativeQueuedMessage() {}
     async setSteerDeliveryState() { return true; }

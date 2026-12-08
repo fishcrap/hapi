@@ -76,6 +76,28 @@ beforeEach(() => {
 
 // ── classifyScheme ────────────────────────────────────────────────────────────
 
+describe('visible local file references', () => {
+    it('shows and copies the complete path even when the file is outside the workspace', async () => {
+        const path = '/tmp/runs/630/transcript.json'
+        const writeText = vi.fn().mockResolvedValue(undefined)
+        Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } })
+        renderA({ href: path, children: '完整交互 transcript.json' }, chatContext())
+        expect(screen.getByText(path)).toBeInTheDocument()
+        expect(screen.queryByRole('link')).toBeNull()
+        fireEvent.click(screen.getByRole('button', { name: /copy path/i }))
+        await waitFor(() => expect(writeText).toHaveBeenCalledWith(path))
+        expect(navigate).not.toHaveBeenCalled()
+    })
+
+    it('keeps in-workspace files clickable while displaying their full path', () => {
+        const path = '/home/ada/coding/hapi/runs/transcript.json'
+        renderA({ href: path, children: '完整交互 transcript.json' }, chatContext())
+        expect(screen.getByText(path)).toBeInTheDocument()
+        fireEvent.click(screen.getByRole('link', { name: '完整交互 transcript.json' }))
+        expect(navigate).toHaveBeenCalledWith(expect.objectContaining({ to: '/sessions/$sessionId/file' }))
+    })
+})
+
 describe('classifyScheme — IANA schemes', () => {
     it.each(['https://example.com', 'http://example.com', 'mailto:user@x.com', 'irc://irc.libera.chat', 'ircs://irc.libera.chat', 'xmpp:user@x.com'])(
         'classifies %s as iana',

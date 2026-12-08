@@ -2134,6 +2134,75 @@ describe('ApiSessionClient durable status identity', () => {
     });
 });
 
+describe('ApiSessionClient Codex history replay', () => {
+    it('stops a background replay before sending another batch when the root closes', async () => {
+        socketHarness.sockets.length = 0
+        const client = new ApiSessionClient('token', createSession({ namespace: 'default' }))
+        const socket = socketHarness.sockets[0]!
+        let stopping = false
+        socket.emitWithAckImpl = async event => {
+            if (event === 'codex-history:lookup') return { ok: true, committedIds: [] }
+            expect(event).toBe('codex-history:append')
+            stopping = true
+            return { ok: true }
+        }
+        try {
+            const body = { message: '内容'.repeat(6000) }
+            await client.replayCodexHistory([
+                { localId: 'first', role: 'agent', body },
+                { localId: 'second', role: 'agent', body }
+            ], () => stopping)
+            expect(socket.timeoutEmits.map(call => call.event)).toEqual(['codex-history:lookup', 'codex-history:append'])
+        } finally {
+            client.close()
+        }
+    })
+
+    it('skips stored rows, sends one byte-bounded batch at a time and checks persistence after a lost ACK', async () => {
+        socketHarness.sockets.length = 0
+        const client = new ApiSessionClient('token', createSession({ namespace: 'default' }))
+        const socket = socketHarness.sockets[0]!
+        const existing = new Set(['already-stored'])
+        const firstAck = deferred<void>()
+        const appended: string[][] = []
+        const reply = '内容'.repeat(6000)
+        socket.emitWithAckImpl = async (event, payload) => {
+            if (event === 'codex-history:lookup') {
+                const { localIds } = payload as { localIds: string[] }
+                return { ok: true, committedIds: localIds.filter(id => existing.has(id)) }
+            }
+            expect(event).toBe('codex-history:append')
+            const { messages } = payload as { messages: { localId: string }[] }
+            const ids = messages.map(msg => msg.localId)
+            appended.push(ids)
+            for (const id of ids) existing.add(id)
+            if (appended.length === 1) {
+                await firstAck.promise
+                socket.connected = false
+                socket.trigger('disconnect', 'transport close')
+                throw new Error('socket disconnected after committing')
+            }
+            return { ok: true }
+        }
+
+        try {
+            const replay = client.replayCodexHistory([
+                { localId: 'already-stored', role: 'user', text: 'existing prompt' },
+                { localId: 'one', role: 'agent', body: { message: reply } },
+                { localId: 'two', role: 'agent', body: { message: reply } },
+                { localId: 'three', role: 'agent', body: { message: reply } }
+            ])
+            await vi.waitFor(() => expect(appended).toEqual([['one']]))
+            firstAck.resolve()
+            await replay
+            expect(appended).toEqual([['one'], ['two'], ['three']])
+            expect(socket.timeoutEmits.filter(call => call.event === 'codex-history:lookup')).toHaveLength(2)
+        } finally {
+            client.close()
+        }
+    })
+})
+
 describe('ApiSessionClient metadata cancellation and reconnect ordering', () => {
     it('abandons a retrying updateMetadata write without sending when signal aborts', async () => {
         socketHarness.sockets.length = 0
