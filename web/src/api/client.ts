@@ -53,6 +53,7 @@ import type {
 import type {
     AgyModelsResponse,
     AgentAvailabilityResponse,
+    AgentQuotasRequest,
     AgentQuotasResponse,
     CodexModelsResponse,
     CursorMigrateOutcome,
@@ -1273,9 +1274,12 @@ export class ApiClient {
         return await this.request<UsageQuotasResponse>(`/api/usage/quotas${refresh ? '?refresh=1' : ''}`)
     }
 
-    async getMachineAgentQuotas(machineId: string, refresh?: boolean): Promise<AgentQuotasResponse> {
+    async getMachineAgentQuotas(machineId: string, options?: AgentQuotasRequest): Promise<AgentQuotasResponse> {
+        const params = new URLSearchParams()
+        if (options?.agent) params.set('agent', options.agent)
+        if (options?.refresh) params.set('refresh', '1')
         return await this.request<AgentQuotasResponse>(
-            `/api/machines/${encodeURIComponent(machineId)}/agent-quotas${refresh ? '?refresh=1' : ''}`
+            `/api/machines/${encodeURIComponent(machineId)}/agent-quotas${params.size ? `?${params}` : ''}`
         )
     }
 

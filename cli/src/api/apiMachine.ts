@@ -10,6 +10,7 @@ import { ForkArchivedCodexRequestSchema } from '@hapi/protocol/apiTypes'
 import { configuration } from '@/configuration'
 import type { ClientToServerEvents, ServerToClientEvents, Update, UpdateMachineBody } from '@hapi/protocol'
 import {
+    AgentQuotasRequestSchema,
     ArchiveCodexSessionRpcRequestSchema,
     ListCodexSessionsRpcRequestSchema,
     ListOpencodeSessionsRpcRequestSchema,
@@ -263,9 +264,10 @@ export class ApiMachineClient {
         this.rpcHandlerManager.registerHandler<AgentQuotasRequest, AgentQuotasResponse>(
             RPC_METHODS.AgentQuotas,
             async (params) => {
+                const request = AgentQuotasRequestSchema.parse(params ?? {})
                 const settings = await readSettings()
                 return await getAgentQuotasResponse({
-                    refresh: params?.refresh === true,
+                    ...request,
                     enableClaudeQuotaProbe: settings?.enableClaudeQuotaProbe === true
                 })
             }

@@ -1056,7 +1056,11 @@ export const AgentQuotaAccountSchema = z.object({
 })
 export type AgentQuotaAccount = z.infer<typeof AgentQuotaAccountSchema>
 
+export const AgentQuotaAgentSchema = z.enum(['codex', 'agy', 'claude'])
+export type AgentQuotaAgent = z.infer<typeof AgentQuotaAgentSchema>
+
 export const AgentQuotasRequestSchema = z.object({
+    agent: AgentQuotaAgentSchema.optional(),
     refresh: z.boolean().optional()
 })
 export type AgentQuotasRequest = z.infer<typeof AgentQuotasRequestSchema>

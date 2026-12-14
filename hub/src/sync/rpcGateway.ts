@@ -27,6 +27,7 @@ import type {
     AgyModelsResponse,
     ClaudeModelsResponse,
     AgentAvailabilityResponse,
+    AgentQuotasRequest,
     AgentQuotasResponse,
     CodexModelSummary,
     CodexModelsResponse,
@@ -468,8 +469,11 @@ export class RpcGateway {
         return UsageQueryResultSchema.parse(result)
     }
 
-    async getAgentQuotas(machineId: string, options?: { refresh?: boolean }): Promise<AgentQuotasResponse> {
-        const params = options?.refresh ? { refresh: true } : {}
+    async getAgentQuotas(machineId: string, options?: AgentQuotasRequest): Promise<AgentQuotasResponse> {
+        const params = {
+            ...(options?.refresh && { refresh: true }),
+            ...(options?.agent && { agent: options.agent })
+        }
         const result = await this.machineRpc(machineId, RPC_METHODS.AgentQuotas, params, 20_000)
         return AgentQuotasResponseSchema.parse(result)
     }

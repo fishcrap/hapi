@@ -1,7 +1,7 @@
 import { cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import type { AgentQuotaBucket, AgentQuotasResponse } from '@hapi/protocol/apiTypes'
+import type { AgentQuotaBucket, AgentQuotasRequest, AgentQuotasResponse } from '@hapi/protocol/apiTypes'
 import { I18nProvider } from '@/lib/i18n-context'
 import {
     AgentQuotaStatus,
@@ -10,7 +10,7 @@ import {
     selectComposerQuotaBuckets
 } from './AgentQuotaStatus'
 
-const getMachineAgentQuotasMock = vi.fn<(machineId: string) => Promise<AgentQuotasResponse>>()
+const getMachineAgentQuotasMock = vi.fn<(machineId: string, options: AgentQuotasRequest) => Promise<AgentQuotasResponse>>()
 
 vi.mock('@/lib/app-context', () => ({
     useAppContext: () => ({
@@ -117,7 +117,7 @@ describe('AgentQuotaStatus', () => {
         getMachineAgentQuotasMock.mockResolvedValue(response)
         renderStatus('claude')
         const chip = await screen.findByRole('button', { name: '5h 12% · 7d 40%' })
-        expect(getMachineAgentQuotasMock).toHaveBeenCalledWith('machine-1')
+        expect(getMachineAgentQuotasMock).toHaveBeenCalledWith('machine-1', { agent: 'claude' })
         // Narrow screens keep only the 5h window on the chip; 7d is sm+ only.
         expect(screen.getByText('5h 12%').className).toBe('')
         expect(chip.textContent).toContain('7d 40%')
@@ -151,6 +151,18 @@ describe('AgentQuotaStatus', () => {
         expect(screen.getByText(/Resets in 2 days 14 hours/)).toBeTruthy()
         expect(screen.getByText('12% used')).toBeTruthy()
         expect(screen.getByText('40% used')).toBeTruthy()
+    })
+
+    it('uses separate requests for Codex and AGY sessions on the same runner', async () => {
+        const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+        getMachineAgentQuotasMock.mockResolvedValue({ ...response, accounts: [] })
+        const codex = renderStatus('codex', queryClient)
+        await vi.waitFor(() => expect(getMachineAgentQuotasMock).toHaveBeenCalledWith('machine-1', { agent: 'codex' }))
+        codex.unmount()
+
+        renderStatus('agy', queryClient)
+        await vi.waitFor(() => expect(getMachineAgentQuotasMock).toHaveBeenCalledWith('machine-1', { agent: 'agy' }))
+        expect(getMachineAgentQuotasMock).toHaveBeenCalledTimes(2)
     })
 
     it('hides previously loaded quotas once a refetch fails', async () => {

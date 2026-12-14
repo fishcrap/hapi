@@ -1,3 +1,5 @@
+import type { AgentQuotaAgent } from '@hapi/protocol/apiTypes'
+
 export const queryKeys = {
     sessions: ['sessions'] as const,
     scratchlistSessionIds: ['scratchlist-session-ids'] as const,
@@ -10,7 +12,7 @@ export const queryKeys = {
     passkeys: ['passkeys'] as const,
     usageSummary: (range: string, timeZone: string) => ['usage-summary', range, timeZone] as const,
     usageQuotas: ['usage-quotas'] as const,
-    machineAgentQuotas: (machineId: string) => ['machine-agent-quotas', machineId] as const,
+    machineAgentQuotas: (machineId: string, agent?: AgentQuotaAgent) => ['machine-agent-quotas', machineId, agent] as const,
     machineCodexModels: (machineId: string) => ['machine-codex-models', machineId] as const,
     machineAgentAvailability: (machineId: string) => ['machine-agent-availability', machineId] as const,
     sessionCodexModels: (sessionId: string) => ['session-codex-models', sessionId] as const,

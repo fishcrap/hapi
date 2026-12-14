@@ -1421,7 +1421,7 @@ describe('machines routes', () => {
         expect(await response.json()).toMatchObject({ success: false, code: RPC_TARGET_MISSING_ERROR_CODE })
     })
 
-    it('forwards agent-quotas requests and refresh flag to SyncEngine.getAgentQuotas and rejects older runners with 409', async () => {
+    it('forwards quota scope and refresh and refuses scoped requests on older runners', async () => {
         const legacyMachine = createMachine()
         const capableMachine = createMachine({
             id: 'machine-2',
@@ -1429,14 +1429,21 @@ describe('machines routes', () => {
                 host: 'localhost',
                 platform: 'darwin',
                 happyCliVersion: '1.0.0',
-                capabilities: [MACHINE_CAPABILITIES.AgentAvailability, MACHINE_CAPABILITIES.AgentQuotas]
+                capabilities: [MACHINE_CAPABILITIES.AgentQuotas, MACHINE_CAPABILITIES.ScopedAgentQuotas]
             }
         })
-        const calls: Array<{ refresh?: boolean } | undefined> = []
+        const unscopedMachine = createMachine({
+            ...capableMachine,
+            id: 'machine-3',
+            metadata: { ...capableMachine.metadata!, capabilities: [MACHINE_CAPABILITIES.AgentQuotas] }
+        })
+        const machines = new Map([legacyMachine, capableMachine, unscopedMachine].map((machine) => [machine.id, machine]))
+        type QuotaOptions = Parameters<SyncEngine['getAgentQuotas']>[1]
+        const calls: QuotaOptions[] = []
         const engine = {
-            getMachine: (id: string) => id === 'machine-2' ? capableMachine : legacyMachine,
-            getMachineByNamespace: (id: string) => id === 'machine-2' ? capableMachine : legacyMachine,
-            getAgentQuotas: async (_machineId: string, options?: { refresh?: boolean }) => {
+            getMachine: (id: string) => machines.get(id),
+            getMachineByNamespace: (id: string) => machines.get(id),
+            getAgentQuotas: async (_machineId: string, options: QuotaOptions) => {
                 calls.push(options)
                 return {
                     accounts: [],
@@ -1449,8 +1456,10 @@ describe('machines routes', () => {
         app.route('/api', createMachinesRoutes(() => engine as SyncEngine))
 
         expect((await app.request('/api/machines/machine-1/agent-quotas')).status).toBe(409)
-        expect((await app.request('/api/machines/machine-2/agent-quotas')).status).toBe(200)
-        expect((await app.request('/api/machines/machine-2/agent-quotas?refresh=1')).status).toBe(200)
-        expect(calls).toEqual([{ refresh: false }, { refresh: true }])
+        expect((await app.request('/api/machines/machine-3/agent-quotas')).status).toBe(200)
+        expect((await app.request('/api/machines/machine-3/agent-quotas?agent=codex')).status).toBe(409)
+        expect((await app.request('/api/machines/machine-2/agent-quotas?agent=unknown')).status).toBe(400)
+        expect((await app.request('/api/machines/machine-2/agent-quotas?agent=codex&refresh=1')).status).toBe(200)
+        expect(calls).toEqual([{ refresh: false }, { refresh: true, agent: 'codex' }])
     })
 })

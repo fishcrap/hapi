@@ -1,5 +1,5 @@
 import { spawn, spawnSync } from 'node:child_process'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { delimiter, join } from 'node:path'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
@@ -91,6 +91,10 @@ if (argv[0] === 'models') {
 }
 if (argv[0] === '-p' && argv[1] === '/usage') {
     log('usage-start')
+    if (process.env.AGY_FAKE_VERIFICATION_COMMAND === '/usage') {
+        err('403 PERMISSION_DENIED: To continue, verify your account.')
+        process.exit(1)
+    }
     if (process.env.AGY_FAKE_USAGE_FAIL === 'hang') wait(6)
     wait(0.1)
     fs.writeFileSync(process.env.AGY_USAGE_DONE, '')
@@ -101,6 +105,10 @@ if (argv[0] === '-p' && argv[1] === '/usage') {
 if (argv[0] === '-p' && argv[1] === '/credits') {
     if (!fs.existsSync(process.env.AGY_USAGE_DONE)) log('credits-before-usage-complete')
     log('credits-start')
+    if (process.env.AGY_FAKE_VERIFICATION_COMMAND === '/credits') {
+        err('403 PERMISSION_DENIED: To continue, verify your account.')
+        process.exit(1)
+    }
     if (process.env.AGY_FAKE_CREDITS_FORK === 'hang') {
         const grandchild = require('node:child_process').spawn(process.execPath, ['-e', 'Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 60_000)'], { stdio: 'ignore' })
         fs.writeFileSync(process.env.AGY_CREDITS_PID, String(process.pid))
@@ -121,6 +129,8 @@ process.exit(2)
             usageDone,
             env: {
                 ...process.env,
+                HOME: directory,
+                HAPI_HOME: directory,
                 PATH: `${directory}${delimiter}${process.env.PATH ?? ''}`,
                 AGY_EVENT_LOG: eventLog,
                 AGY_USAGE_DONE: usageDone
@@ -170,29 +180,57 @@ process.exit(2)
         }
     })
 
-    agyFixtureIt('rechecks agy auth on ordinary polls and explicit refreshes', async () => {
+    agyFixtureIt('skips ordinary probes after sign-in failure and allows explicit refresh', async () => {
         const fakeAgy = createFakeAgy()
         try {
             const env = { ...fakeAgy.env, AGY_FAKE_AUTH: 'unauthenticated' }
             expect((await probeAgyQuota(env)).status).toBe('unauthenticated')
-            // a normal poll re-runs the safe models check instead of replaying the verdict
             expect((await probeAgyQuota(env)).status).toBe('unauthenticated')
-            expect(readFileSync(fakeAgy.eventLog, 'utf8').trim().split('\n')).toEqual(['models', 'models'])
+            expect(readFileSync(fakeAgy.eventLog, 'utf8').trim().split('\n')).toEqual(['models'])
 
             // an explicit refresh runs the same safe check
             expect((await probeAgyQuota(env, { refresh: true })).status).toBe('unauthenticated')
-            expect(readFileSync(fakeAgy.eventLog, 'utf8').trim().split('\n')).toEqual(['models', 'models', 'models'])
+            expect(readFileSync(fakeAgy.eventLog, 'utf8').trim().split('\n')).toEqual(['models', 'models'])
 
             // the user signs in; refresh recovers to ok
             const recovered = await probeAgyQuota(fakeAgy.env, { refresh: true })
             expect(recovered.status).toBe('ok')
             const events = readFileSync(fakeAgy.eventLog, 'utf8').trim().split('\n')
-            expect(events.filter((event) => event === 'models')).toHaveLength(4)
+            expect(events.filter((event) => event === 'models')).toHaveLength(3)
             expect(events.filter((event) => event === '-p /usage --output-format json')).toHaveLength(1)
             expect(events.filter((event) => event === '-p /credits --output-format json')).toHaveLength(1)
             expect(events.filter((event) => event === 'usage-start')).toHaveLength(1)
             expect(events.filter((event) => event === 'credits-start')).toHaveLength(1)
         } finally {
+            rmSync(fakeAgy.directory, { recursive: true, force: true })
+        }
+    })
+
+    agyFixtureIt.each(['/usage', '/credits'])('keeps automatic probes paused after %s requires verification', async (command) => {
+        const fakeAgy = createFakeAgy()
+        vi.useFakeTimers({ toFake: ['Date'] })
+        try {
+            const env = { ...fakeAgy.env, AGY_FAKE_VERIFICATION_COMMAND: command }
+            const query = (refresh = false) => getAgentQuotasResponse({ agent: 'agy', env, refresh })
+            const verificationRequired = { agent: 'agy', status: 'unauthenticated', note: 'Antigravity account verification required' }
+            expect((await query()).accounts).toMatchObject([verificationRequired])
+            const events = readFileSync(fakeAgy.eventLog, 'utf8')
+            expect(events).toContain(`-p ${command}`)
+
+            vi.setSystemTime(Date.now() + 120_000)
+            expect((await query()).accounts).toMatchObject([verificationRequired])
+            _resetAgentQuotasCacheForTests()
+            expect((await query()).accounts).toMatchObject([verificationRequired])
+            expect(readFileSync(fakeAgy.eventLog, 'utf8')).toBe(events)
+
+            expect((await query(true)).accounts).toMatchObject([verificationRequired])
+            const retriedEvents = readFileSync(fakeAgy.eventLog, 'utf8')
+            expect(retriedEvents.trim().split('\n').filter((event) => event === 'models')).toHaveLength(2)
+            vi.setSystemTime(Date.now() + 120_000)
+            expect((await query()).accounts).toMatchObject([verificationRequired])
+            expect(readFileSync(fakeAgy.eventLog, 'utf8')).toBe(retriedEvents)
+        } finally {
+            vi.useRealTimers()
             rmSync(fakeAgy.directory, { recursive: true, force: true })
         }
     })
@@ -294,10 +332,10 @@ process.exit(2)
                     (await getAgentQuotasResponse({ env })).accounts.find((account) => account.agent === 'agy')?.status
 
                 expect(await agyStatus({ ...fakeAgy.env, AGY_FAKE_AUTH: 'unauthenticated' })).toBe('unauthenticated')
-                // the one-minute response cache still serves the last verdict
                 expect(await agyStatus(fakeAgy.env)).toBe('unauthenticated')
-                // the next uncached poll must run the safe models check again
-                vi.setSystemTime(Date.now() + 61_000)
+                const authDir = join(fakeAgy.directory, '.gemini', 'antigravity-cli')
+                mkdirSync(authDir, { recursive: true })
+                writeFileSync(join(authDir, 'antigravity-oauth-token'), 'fake token')
                 expect(await agyStatus(fakeAgy.env)).toBe('ok')
                 const events = readFileSync(fakeAgy.eventLog, 'utf8').trim().split('\n')
                 expect(events.filter((event) => event === 'models')).toHaveLength(2)
@@ -851,6 +889,20 @@ process.exit(2)
         const third = await getAgentQuotasResponse({ env: {} })
         expect(availabilitySpy).toHaveBeenCalledTimes(4)
         expect(third.accounts).toHaveLength(3)
+    })
+
+    it('probes and caches a scoped quota request without checking other agents', async () => {
+        const availability = vi.spyOn(agentAvailability, 'getAgentAvailability').mockImplementation((agent) => ({
+            agent,
+            available: false
+        }))
+
+        const codex = await getAgentQuotasResponse({ env: {}, agent: 'codex', enableClaudeQuotaProbe: true })
+        expect(codex.accounts.map((account) => account.agent)).toEqual(['codex'])
+        const agy = await getAgentQuotasResponse({ env: {}, agent: 'agy', enableClaudeQuotaProbe: true })
+        expect(agy.accounts.map((account) => account.agent)).toEqual(['agy'])
+        expect(await getAgentQuotasResponse({ env: {}, agent: 'codex', enableClaudeQuotaProbe: true })).toBe(codex)
+        expect(availability.mock.calls.map(([agent]) => agent)).toEqual(['codex', 'agy'])
     })
 
     it.each([undefined, false])('skips Claude while refreshing other agents with enableClaudeQuotaProbe=%s', async (enableClaudeQuotaProbe) => {

@@ -6911,7 +6911,7 @@ export class SyncEngine {
         return await this.rpcGateway.queryUsage(machineId, agent, force)
     }
 
-    async getAgentQuotas(machineId: string, options?: { refresh?: boolean }): ReturnType<RpcGateway['getAgentQuotas']> {
+    async getAgentQuotas(machineId: string, options?: Parameters<RpcGateway['getAgentQuotas']>[1]): ReturnType<RpcGateway['getAgentQuotas']> {
         return await this.rpcGateway.getAgentQuotas(machineId, options)
     }
 
