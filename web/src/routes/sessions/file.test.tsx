@@ -10,6 +10,9 @@ const goBackMock = vi.fn()
 const copyMock = vi.hoisted(() => vi.fn())
 const getGitDiffFileMock = vi.hoisted(() => vi.fn())
 const readSessionFileMock = vi.hoisted(() => vi.fn())
+const workspacePreviewMock = vi.hoisted(() => vi.fn())
+const navigateMock = vi.hoisted(() => vi.fn())
+const searchMock = vi.hoisted(() => vi.fn())
 
 const sampleMarkdown = '# Heading\n\n| Col A | Col B |\n| --- | --- |\n| one | two |'
 const filePath = 'docs/README.md'
@@ -20,10 +23,8 @@ const fileModified = 1_784_175_060_000
 
 vi.mock('@tanstack/react-router', () => ({
     useParams: () => ({ sessionId: 'session-1' }),
-    useSearch: () => ({
-        path: encodedPath,
-        staged: undefined,
-    }),
+    useSearch: searchMock,
+    useNavigate: () => navigateMock,
 }))
 
 vi.mock('@/lib/app-context', () => ({
@@ -31,6 +32,7 @@ vi.mock('@/lib/app-context', () => ({
         api: {
             getGitDiffFile: getGitDiffFileMock,
             readSessionFile: readSessionFileMock,
+            previewWorkspaceFile: workspacePreviewMock,
         },
     }),
 }))
@@ -75,6 +77,7 @@ function renderWithProviders() {
 describe('FilePage markdown preview', () => {
     beforeEach(() => {
         vi.clearAllMocks()
+        searchMock.mockReturnValue({ path: encodedPath })
         getGitDiffFileMock.mockResolvedValue({ success: true, stdout: '' })
         readSessionFileMock.mockResolvedValue({
             success: true,
@@ -84,6 +87,27 @@ describe('FilePage markdown preview', () => {
         })
         window.localStorage.clear()
         window.sessionStorage.clear()
+    })
+
+    it('shows a runner file page with navigation through the preview API', async () => {
+        const path = '/workspace/results/evaluation-service.log'
+        searchMock.mockReturnValue({ path: encodeBase64(path), runnerPreview: true, page: 1 })
+        workspacePreviewMock.mockResolvedValue({
+            success: true,
+            content: encodeBase64('log text on the second page'),
+            size: 66_650_548,
+            pagination: { page: 1, pageCount: 255 }
+        })
+        renderWithProviders()
+        expect(await screen.findByText('log text on the second page')).toBeInTheDocument()
+        expect(screen.getByText('Page 2 of 255')).toBeInTheDocument()
+        expect(workspacePreviewMock).toHaveBeenCalledWith('session-1', path, 1)
+        expect(readSessionFileMock).not.toHaveBeenCalled()
+        expect(getGitDiffFileMock).not.toHaveBeenCalled()
+        fireEvent.click(screen.getByRole('button', { name: 'Next' }))
+        expect(navigateMock).toHaveBeenCalledWith(expect.objectContaining({
+            search: expect.objectContaining({ runnerPreview: true, page: 2 }), replace: true
+        }))
     })
 
     it('renders markdown preview by default and toggles to source', async () => {

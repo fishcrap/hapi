@@ -1176,6 +1176,21 @@ export type FileReadResponse = {
     error?: string
 }
 
+export const WorkspaceFilePreviewQuerySchema = z.object({
+    path: z.string().min(1).max(8192),
+    page: z.coerce.number().int().nonnegative().optional()
+})
+
+export const WorkspaceFilePreviewRequestSchema = WorkspaceFilePreviewQuerySchema.extend({
+    cwd: z.string().min(1),
+    page: z.number().int().nonnegative().optional()
+})
+
+export type WorkspaceFilePreviewRequest = z.infer<typeof WorkspaceFilePreviewRequestSchema>
+export type WorkspaceFilePreviewResponse = FileReadResponse & {
+    pagination?: { page: number; pageCount: number }
+}
+
 export type GeneratedImageResponse = {
     success: boolean
     content?: string

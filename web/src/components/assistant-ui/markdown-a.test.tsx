@@ -15,6 +15,8 @@ import React from 'react'
 import { defaultComponents, classifyScheme, denyOnlyTransform, UriConfirmProvider } from '@/components/assistant-ui/markdown-text'
 import { HappyChatProvider, type HappyChatContextValue } from '@/components/AssistantChat/context'
 import { I18nProvider } from '@/lib/i18n-context'
+import { MarkdownRenderer } from '@/components/MarkdownRenderer'
+import { encodeBase64 } from '@/lib/utils'
 import type { ApiClient } from '@/api/client'
 
 const navigate = vi.fn()
@@ -77,6 +79,31 @@ beforeEach(() => {
 // ── classifyScheme ────────────────────────────────────────────────────────────
 
 describe('visible local file references', () => {
+    it('opens a file URI in the session runner preview', () => {
+        const content = '[evaluation-service.log](file:///Users/sxj/src/results%20folder/evaluation-service.log)'
+        render(
+            <I18nProvider>
+                <HappyChatProvider value={chatContext()}>
+                    <MarkdownRenderer content={content} />
+                </HappyChatProvider>
+            </I18nProvider>
+        )
+
+        const link = screen.getByRole('link', { name: 'evaluation-service.log' })
+        const href = new URL(link.getAttribute('href')!, 'https://example.com')
+        expect(href.pathname).toBe('/sessions/session-1/file')
+        expect(href.searchParams.get('runnerPreview')).toBe('true')
+        fireEvent.click(link)
+        expect(navigate).toHaveBeenCalledWith(expect.objectContaining({
+            to: '/sessions/$sessionId/file',
+            search: {
+                path: encodeBase64('/Users/sxj/src/results folder/evaluation-service.log'),
+                origin: 'chat',
+                runnerPreview: true
+            }
+        }))
+    })
+
     it('shows and copies the complete path even when the file is outside the workspace', async () => {
         const path = '/tmp/runs/630/transcript.json'
         const writeText = vi.fn().mockResolvedValue(undefined)

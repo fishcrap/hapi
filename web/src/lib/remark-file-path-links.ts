@@ -22,6 +22,18 @@ export const COMMON_FILE_EXTENSIONS = new Set([
     'xml', 'yaml', 'yml', 'zsh'
 ])
 
+/** Local file URLs are references to the session machine. */
+export function fileUrlPath(href: string): string | null {
+    if (!/^file:\/\/(?:localhost)?\/(?!\/)/i.test(href) || /[\\\x00-\x1f\x7f]|%2f|%5c/i.test(href)) return null
+    try {
+        const path = decodeURIComponent(new URL(href).pathname)
+        if (path === '/' || /[\x00-\x1f\x7f]/.test(path)) return null
+        return path.replace(/^\/(?=[A-Za-z]:\/)/, '')
+    } catch {
+        return null
+    }
+}
+
 type MarkdownNode = {
     type?: string
     value?: string
@@ -212,10 +224,14 @@ function linkInlineCodeNode(node: MarkdownNode): MarkdownNode | null {
 // Still rejects: POSIX/Windows abs / `~/` (need session cwd — handled fail-closed in <A>),
 // `../`, scheme-bearing URLs, and non-file targets (`/settings`, `#section`).
 function rewriteFileLinkNode(node: MarkdownNode): void {
-    if (node.type !== 'link') return
     const url = node.url
     if (!url) return
     if (url.startsWith(FILE_PATH_HREF_PREFIX)) return
+    if (fileUrlPath(url)) {
+        node.url = createFileHref(url)
+        return
+    }
+    if (node.type !== 'link') return
 
     // Strip #fragment / ?query so `file.md#section` can still rewrite.
     const hashIdx = url.indexOf('#')
@@ -272,7 +288,7 @@ function visit(
             nextChildren.push(linkInlineCodeNode(child) ?? child)
             continue
         }
-        if (child.type === 'link') {
+        if (child.type === 'link' || child.type === 'definition') {
             if (rewriteExplicitLinks) rewriteFileLinkNode(child)
             nextChildren.push(child)
             continue

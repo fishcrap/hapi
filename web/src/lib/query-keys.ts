@@ -20,6 +20,7 @@ export const queryKeys = {
     sessionFiles: (sessionId: string, query: string) => ['session-files', sessionId, query] as const,
     sessionDirectory: (sessionId: string, path: string) => ['session-directory', sessionId, path] as const,
     sessionFile: (sessionId: string, path: string) => ['session-file', sessionId, path] as const,
+    workspaceFilePreview: (sessionId: string, path: string, page: number) => ['workspace-file-preview', sessionId, path, page] as const,
     gitFileDiff: (sessionId: string, path: string, staged?: boolean) => [
         'git-file-diff',
         sessionId,

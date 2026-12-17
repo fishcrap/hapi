@@ -35,6 +35,7 @@ export type {
     DshModelsResponse,
     DshModelSummary,
     FileReadResponse,
+    WorkspaceFilePreviewResponse,
     GitCommandResponse,
     GrokModelsResponse,
     GrokModelSummary,

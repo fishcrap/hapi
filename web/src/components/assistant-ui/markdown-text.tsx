@@ -28,7 +28,7 @@ import { useCodeWrap, useCodeWrapToggle } from '@/hooks/useCodeWrap'
 import { CopyIcon, CheckIcon, WrapIcon } from '@/components/icons'
 import { useTranslation } from '@/lib/use-translation'
 import { useOptionalHappyChatContext } from '@/components/AssistantChat/context'
-import { decodeFilePathCandidateHref, decodeFilePathHref, remarkFilePathLinks } from '@/lib/remark-file-path-links'
+import { decodeFilePathCandidateHref, decodeFilePathHref, fileUrlPath, remarkFilePathLinks } from '@/lib/remark-file-path-links'
 import { classifyNoSchemeHref, hasKnownFileExtension, resolveMarkdownRelativePath, splitHrefMeta } from '@/lib/markdown-href-policy'
 import { useQuery } from '@tanstack/react-query'
 import { useAppContext } from '@/lib/app-context'
@@ -532,14 +532,16 @@ function FilePathAnchor(props: ComponentPropsWithoutRef<'a'> & {
     filePath: string
     sessionId: string
     fileSearch?: MarkdownFileSearch
+    runnerPreview?: true
 }) {
-    const { filePath, sessionId, fileSearch = { origin: 'chat' }, ...anchorProps } = props
+    const { filePath, sessionId, fileSearch = { origin: 'chat' }, runnerPreview, ...anchorProps } = props
     const navigate = useNavigate()
     const rel = anchorProps.target === '_blank' ? (anchorProps.rel ?? 'noreferrer') : anchorProps.rel
-    const fileRouteSearch = { path: encodeBase64(filePath), ...fileSearch }
-    const search = new URLSearchParams(
-        Object.entries(fileRouteSearch).filter((entry): entry is [string, string] => entry[1] !== undefined)
-    ).toString()
+    const fileRouteSearch = { path: encodeBase64(filePath), ...fileSearch, runnerPreview }
+    const search = new URLSearchParams()
+    for (const [key, value] of Object.entries(fileRouteSearch)) {
+        if (value !== undefined) search.set(key, String(value))
+    }
     const href = `/sessions/${encodeURIComponent(sessionId)}/file?${search}`
 
     const handleClick = (event: MouseEvent<HTMLAnchorElement>) => {
@@ -723,7 +725,10 @@ function A(props: ComponentPropsWithoutRef<'a'>) {
     // Removing it requires tests that render <A> directly to wrap with
     // <UriConfirmProvider> (or supply a mock UriConfirmContext.Provider).
     const ctx = useContext(UriConfirmContext)
-    const filePath = typeof props.href === 'string' ? decodeFilePathHref(props.href) : null
+    const linkedPath = typeof props.href === 'string' ? decodeFilePathHref(props.href) : null
+    const runnerFilePath = linkedPath ? fileUrlPath(linkedPath) : null
+    const filePath = runnerFilePath ?? linkedPath
+    const runnerPreview = runnerFilePath ? true : undefined
     const candidatePath =
         typeof props.href === 'string' ? decodeFilePathCandidateHref(props.href) : null
     const targetSessionId = typeof props.href === 'string' ? parseSessionPathHref(props.href) : null
@@ -738,13 +743,13 @@ function A(props: ComponentPropsWithoutRef<'a'>) {
             props.children,
             fileBase,
             (children, key) => (
-                <FilePathAnchor key={key} {...props} filePath={filePath} sessionId={chat.sessionId}>
+                <FilePathAnchor key={key} {...props} filePath={filePath} sessionId={chat.sessionId} runnerPreview={runnerPreview}>
                     {children}
                 </FilePathAnchor>
             ),
         )
         if (split) return split
-        return <FilePathAnchor {...props} filePath={filePath} sessionId={chat.sessionId} />
+        return <FilePathAnchor {...props} filePath={filePath} sessionId={chat.sessionId} runnerPreview={runnerPreview} />
     }
 
     if (targetSessionId) {

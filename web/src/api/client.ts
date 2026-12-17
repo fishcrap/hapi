@@ -63,6 +63,7 @@ import type {
     DeleteUploadResponse,
     DshModelsResponse,
     FileReadResponse,
+    WorkspaceFilePreviewResponse,
     GitCommandResponse,
     GrokModelsResponse,
     KimiModelsResponse,
@@ -773,6 +774,11 @@ export class ApiClient {
         params.set('path', path)
         if (maxBytes !== undefined) params.set('maxBytes', String(maxBytes))
         return await this.request<FileReadResponse>(`/api/sessions/${encodeURIComponent(sessionId)}/file?${params.toString()}`)
+    }
+
+    async previewWorkspaceFile(sessionId: string, path: string, page: number): Promise<WorkspaceFilePreviewResponse> {
+        const params = new URLSearchParams({ path, page: String(page) })
+        return await this.request<WorkspaceFilePreviewResponse>(`/api/sessions/${encodeURIComponent(sessionId)}/file-preview?${params.toString()}`)
     }
 
     async listSessionDirectory(sessionId: string, path?: string): Promise<ListDirectoryResponse> {

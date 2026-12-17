@@ -6967,6 +6967,22 @@ export class SyncEngine {
         }
     }
 
+    async previewWorkspaceFile(sessionId: string, path: string, page?: number) {
+        const session = this.sessionCache.getSession(sessionId)
+        const cwd = session?.metadata?.path
+        if (!session || !session.metadata?.machineId || !cwd) {
+            return { success: false, error: 'Session machine or workspace is unavailable' }
+        }
+
+        const machine = this.resolveOnlineMachineForSession(session, session.namespace, { strictMachineId: true })
+        if (!machine) return { success: false, error: 'Session runner is offline' }
+        if (!machine.metadata?.capabilities?.includes(MACHINE_CAPABILITIES.WorkspaceFilePreview)) {
+            return { success: false, error: 'Upgrade the session runner to preview file links' }
+        }
+
+        return await this.rpcGateway.previewWorkspaceFile(machine.id, { cwd, path, page })
+    }
+
     async readGeneratedImage(sessionId: string, imageId: string): Promise<RpcGeneratedImageResponse> {
         return await this.rpcGateway.readGeneratedImage(sessionId, imageId)
     }

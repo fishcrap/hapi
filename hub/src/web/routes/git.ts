@@ -1,5 +1,6 @@
 import { Hono } from 'hono'
 import { isWildcardSearch, matchesSearchQuery, toSearchGlob } from '@hapi/protocol'
+import { WorkspaceFilePreviewQuerySchema } from '@hapi/protocol/apiTypes'
 import { z } from 'zod'
 import type { SyncEngine } from '../../sync/syncEngine'
 import type { WebAppEnv } from '../middleware/auth'
@@ -290,6 +291,21 @@ export function createGitRoutes(getSyncEngine: () => SyncEngine | null): Hono<We
             parsed.data.path,
             parsed.data.maxBytes === undefined ? undefined : { maxBytes: parsed.data.maxBytes }
         ))
+        return c.json(result)
+    })
+
+    app.get('/sessions/:id/file-preview', async (c) => {
+        const engine = requireSyncEngine(c, getSyncEngine)
+        if (engine instanceof Response) return engine
+
+        const sessionResult = requireSessionFromParam(c, engine)
+        if (sessionResult instanceof Response) return sessionResult
+
+        const parsed = WorkspaceFilePreviewQuerySchema.safeParse(c.req.query())
+        if (!parsed.success) return c.json({ error: 'Invalid file preview request' }, 400)
+
+        const { path, page } = parsed.data
+        const result = await runRpc(() => engine.previewWorkspaceFile(sessionResult.sessionId, path, page))
         return c.json(result)
     })
 

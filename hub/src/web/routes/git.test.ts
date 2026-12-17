@@ -84,6 +84,26 @@ describe('generated images route', () => {
 })
 
 describe('session file route', () => {
+    it('routes a file preview through session access with a validated page', async () => {
+        const session = { id: 'session-1', namespace: 'default' } as unknown as Session
+        const calls: unknown[][] = []
+        const app = buildApp({
+            resolveSessionAccess: () => ({ ok: true, sessionId: session.id, session }),
+            previewWorkspaceFile: async (...args) => {
+                calls.push(args)
+                return { success: true, content: 'YQ==' }
+            }
+        })
+        const path = '/workspace/results/evaluation-service.log'
+        const url = `/api/sessions/session-1/file-preview?path=${encodeURIComponent(path)}`
+
+        expect((await app.request(url + '&page=-1')).status).toBe(400)
+        const response = await app.request(url + '&page=7')
+        expect(response.status).toBe(200)
+        expect(await response.json()).toEqual({ success: true, content: 'YQ==' })
+        expect(calls).toEqual([[session.id, path, 7]])
+    })
+
     it('forwards a bounded read size to the session RPC', async () => {
         const session = { id: 'session-1', namespace: 'default', active: true, metadata: { path: '/workspace' } } as unknown as Session
         let readOptions: { maxBytes?: number } | undefined

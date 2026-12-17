@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { decodeFilePathHref, remarkFilePathLinks } from '@/lib/remark-file-path-links'
+import { decodeFilePathHref, fileUrlPath, remarkFilePathLinks } from '@/lib/remark-file-path-links'
 
 type TestNode = {
     type: string
@@ -33,6 +33,19 @@ function linkedPath(node: TestNode): string | null {
 }
 
 describe('remarkFilePathLinks', () => {
+    it('preserves local file URLs for in-app preview and rejects network hosts', () => {
+        const local = 'file:///Users/sxj/src/run%20results/evaluation-service.log'
+        const remote = 'file://another-machine/path/evaluation-service.log'
+        const nodes = transformNodes([{ type: 'link', url: local }, { type: 'link', url: remote }])
+        expect(linkedPath(nodes[0]!)).toBe(local)
+        expect(nodes[1]!.url).toBe(remote)
+        expect(fileUrlPath(local)).toBe('/Users/sxj/src/run results/evaluation-service.log')
+        expect(fileUrlPath('file:///C:/logs/service.log')).toBe('C:/logs/service.log')
+        expect(fileUrlPath('file:////another-machine/share/log')).toBeNull()
+        expect(fileUrlPath('file:///tmp/%00file.log')).toBeNull()
+        expect(fileUrlPath(remote)).toBeNull()
+    })
+
     it('links relative code paths and strips line suffixes from the target path', () => {
         const nodes = transform('Open web/src/router.tsx:42 please')
         const link = nodes.find((node) => node.type === 'link')

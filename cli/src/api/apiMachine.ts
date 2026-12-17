@@ -213,10 +213,7 @@ export class ApiMachineClient {
         })
 
         registerCommonHandlers(this.rpcHandlerManager, getInvokedCwd())
-        registerWorkspaceFileHandlers(this.rpcHandlerManager, {
-            resolveForCheck: (path) => this.pathPolicy.resolveForCheck(path),
-            isWithinSpawnRoots: (path) => this.pathPolicy.isWithinSpawnRoots(path),
-        })
+        registerWorkspaceFileHandlers(this.rpcHandlerManager, this.pathPolicy)
 
         // Only the machine daemon answers `<machineId>:listAgyModels`, so it is
         // the one process that can tell the hub its catalog moved.
