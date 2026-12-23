@@ -179,6 +179,8 @@ export type SessionResponse = { session: Session }
 export type MessagesResponse = {
     messages: DecryptedMessage[]
     page: {
+        /** Opaque, session-scoped validation of the web client's cached message window. */
+        windowVersion?: string
         /** Readable revision covered by this tail snapshot; absent on history pages. */
         readThroughRevision?: number
         direction: 'latest' | 'before' | 'after'

@@ -4,6 +4,7 @@ import type { SessionMetadataSummary } from '@/types/api'
 import { memo, useEffect, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent, type ReactNode } from 'react'
 import { getClaudeModelLabel, isObject, safeStringify } from '@hapi/protocol'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
+import { hasCommandPreview, HistoryCommand } from './HistoryCommand'
 import { CodeBlock } from '@/components/CodeBlock'
 import { MarkdownRenderer } from '@/components/MarkdownRenderer'
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogTrigger } from '@/components/ui/dialog'
@@ -311,7 +312,7 @@ function renderToolInput(block: ToolCallBlock, surface: 'inline' | 'dialog' = 'i
     // dialog surface (button-free) keeps the toggle.
     const codeBlockSurfaceProps = surface === 'dialog'
         ? { size: 'comfortable' as const, scrollY: true }
-        : { showWrapToggle: false }
+        : { showWrapToggle: false, showCopyButton: !hasCommandPreview(block) }
     const toolName = block.tool.name
     const input = block.tool.input
 
@@ -442,6 +443,15 @@ export function ToolDetailDialogContent(props: {
                 </div>
             ) : null}
         </div>
+    )
+}
+
+export function ToolDetails(props: Pick<ToolCardProps, 'api' | 'sessionId' | 'metadata' | 'block'>) {
+    if (!hasCommandPreview(props.block)) return <ToolDetailDialogContent {...props} />
+    return (
+        <HistoryCommand {...props}>
+            {block => <ToolDetailDialogContent block={block} metadata={props.metadata} />}
+        </HistoryCommand>
     )
 }
 
@@ -593,7 +603,7 @@ function ToolCardInner(props: ToolCardProps) {
                         <DialogHeader className="text-left">
                             <DialogTitle>{toolTitle}</DialogTitle>
                         </DialogHeader>
-                        <ToolDetailDialogContent block={props.block} metadata={props.metadata} />
+                        <ToolDetails {...props} />
                     </DialogContent>
                 </Dialog>
             </CardHeader>

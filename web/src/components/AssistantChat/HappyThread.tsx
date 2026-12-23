@@ -15,6 +15,7 @@ import {
 import { formatMessageTimestampTitle, formatOutlineTimestamp } from '@/chat/presentation'
 import {
     HappyChatProvider,
+    type HappyChatContextValue,
     type OlderHistoryLoadResult
 } from '@/components/AssistantChat/context'
 import { HappyAssistantMessage } from '@/components/AssistantChat/messages/AssistantMessage'
@@ -29,7 +30,7 @@ import { ShareTurnDialog } from '@/components/AssistantChat/ShareTurnDialog'
 import { getSessionModelLabel } from '@/lib/sessionModelLabel'
 import { getSessionTitle } from '@/lib/sessionTitle'
 import { isFastServiceTier } from '@/components/AssistantChat/codexFastMode'
-import type { OlderLoadOutcome } from '@/lib/message-window-store'
+import type { MessageWindowLoadStatus, OlderLoadOutcome } from '@/lib/message-window-store'
 import { useSessionHeaderMetadata } from '@/hooks/useSessionHeaderMetadata'
 import { useMachines } from '@/hooks/queries/useMachines'
 import { useMachineLabels } from '@/hooks/useMachineLabels'
@@ -46,6 +47,8 @@ import { useMinuteTick } from '@/hooks/useMinuteTick'
 import { matchesSearchQuery } from '@hapi/protocol'
 
 type ScrollAnchor = {
+    toolId?: string
+    fallback?: ScrollAnchor
     id: string
     topOffset: number
 }
@@ -88,6 +91,32 @@ type ShareTurnSnapshot = {
     html: string
     text: string
     role?: 'user' | 'assistant'
+}
+
+type ChatCallback = (...args: never[]) => unknown
+
+type StableChatCallbacks<T extends Record<string, ChatCallback | undefined>> = {
+    [K in keyof T]: NonNullable<T[K]>
+}
+
+/** Keep wrapper identity stable and forward each call to the latest handler. */
+export function useStableChatCallbacks<T extends Record<string, ChatCallback | undefined>>(
+    callbacks: T
+): StableChatCallbacks<T> {
+    const latestRef = useRef(callbacks)
+    latestRef.current = callbacks
+    const wrappersRef = useRef<StableChatCallbacks<T> | null>(null)
+    if (!wrappersRef.current) {
+        const wrappers: Record<string, ChatCallback> = {}
+        for (const key of Object.keys(callbacks)) {
+            wrappers[key] = (...args: never[]) => {
+                const handler = latestRef.current[key] as ChatCallback | undefined
+                return handler ? handler(...args) : undefined
+            }
+        }
+        wrappersRef.current = wrappers as StableChatCallbacks<T>
+    }
+    return wrappersRef.current
 }
 
 export function isNestedScrollEvent(event: Event): boolean {
@@ -274,16 +303,21 @@ export function anchorMessageIdFromAnchor(anchor: ScrollAnchor | null): string |
 export function captureScrollAnchor(viewport: HTMLElement): ScrollAnchor | null {
     const viewportRect = viewport.getBoundingClientRect()
     const messages = Array.from(viewport.querySelectorAll<HTMLElement>(MESSAGE_ANCHOR_SELECTOR))
+    let first: ScrollAnchor | null = null
     for (const message of messages) {
         const rect = message.getBoundingClientRect()
-        if (rect.bottom > viewportRect.top && rect.top < viewportRect.bottom) {
-            return {
-                id: message.id,
-                topOffset: rect.top - viewportRect.top
-            }
+        if (rect.top >= viewportRect.bottom) continue
+        if (rect.bottom <= viewportRect.top) continue
+        const toolId = message.querySelector<HTMLElement>('[data-history-tool]')?.dataset.historyTool
+        const anchor = { id: message.id, topOffset: rect.top - viewportRect.top, ...(toolId ? { toolId } : {}) }
+        if (!first && !toolId) return anchor
+        if (first) {
+            first.fallback = anchor
+            break
         }
+        first = anchor
     }
-    return null
+    return first
 }
 
 function capturePrependFirstCardMetrics(
@@ -303,9 +337,14 @@ function capturePrependFirstCardMetrics(
 }
 
 export function restoreScrollAnchor(viewport: HTMLElement, anchor: ScrollAnchor): boolean {
-    const target = document.getElementById(anchor.id)
+    let target = document.getElementById(anchor.id)
     if (!target || !viewport.contains(target)) {
-        return false
+        // A lone tool at a page boundary can become part of a collapsed group.
+        const toolId = anchor.toolId
+        const group = toolId && Array.from(viewport.querySelectorAll<HTMLElement>('[data-history-group]'))
+            .find(node => node.dataset.historyGroup?.includes(JSON.stringify(toolId)))
+        target = group ? group.closest<HTMLElement>(MESSAGE_ANCHOR_SELECTOR) : null
+        if (!target) return anchor.fallback ? restoreScrollAnchor(viewport, anchor.fallback) : false
     }
     const viewportRect = viewport.getBoundingClientRect()
     const targetRect = target.getBoundingClientRect()
@@ -533,6 +572,36 @@ function MessageSkeleton() {
     )
 }
 
+/**
+ * The window's messages could not be loaded and there is no row to show: not
+ * an empty conversation, which is what the empty thread used to look like,
+ * with a line of the error's own words at the top of the list. The words are
+ * the app's; the error itself stays in the window's `warning`.
+ */
+function MessageLoadFailure(props: { retrying: boolean; onRetry?: () => void }) {
+    const { t } = useTranslation()
+    return (
+        <div
+            data-testid="messages-load-failed"
+            role="alert"
+            className="flex flex-col items-center justify-center gap-3 px-4 py-16 text-center"
+        >
+            <div className="text-sm font-medium text-[var(--app-fg)]">{t('message.loadFailed')}</div>
+            <div className="max-w-md text-xs text-[var(--app-hint)]">{t('message.loadFailedHint')}</div>
+            {props.onRetry ? (
+                <button
+                    type="button"
+                    onClick={props.onRetry}
+                    disabled={props.retrying}
+                    className="rounded-md bg-[var(--app-button)] px-3 py-1.5 text-sm text-[var(--app-button-text)] disabled:cursor-default disabled:opacity-60"
+                >
+                    {props.retrying ? t('message.retrying') : t('button.retry')}
+                </button>
+            ) : null}
+        </div>
+    )
+}
+
 const THREAD_MESSAGE_COMPONENTS = {
     UserMessage: HappyUserMessage,
     AssistantMessage: HappyAssistantMessage,
@@ -730,6 +799,14 @@ export function HappyThread(props: {
      */
     cachedTailFirstFrame?: boolean
     messagesWarning: string | null
+    /**
+     * What the load of the messages looks like to the reader (see
+     * `getMessageWindowLoadStatus`): which of a conversation still loading,
+     * one that failed to load, and one that is empty is on screen.
+     */
+    loadStatus?: MessageWindowLoadStatus
+    /** Load the messages again (the Retry of a load that failed). */
+    onRetryLoad?: () => void
     hasMoreMessages: boolean
     /** A context window still has messages between it and the session head. */
     hasMoreNewerMessages?: boolean
@@ -2816,7 +2893,13 @@ export function HappyThread(props: {
         clearFailureRetryTimer
     ])
 
-    const showSkeleton = props.isSyncingTail && props.rawMessagesCount === 0
+    // The skeleton is the first page's alone: once a page has landed the thread is
+    // drawn, an empty conversation included. A load that failed keeps its notice
+    // while the next attempt runs, rather than trading it for the skeleton and back.
+    const loadStatus = props.loadStatus
+        ?? (props.isSyncingTail && props.rawMessagesCount === 0 ? 'loading' : 'ready')
+    const showSkeleton = loadStatus === 'loading'
+    const loadFailed = loadStatus === 'failed' || loadStatus === 'retrying'
     const handleShareTurn = useCallback((
         messageTarget: HTMLElement | string | null,
         clientY?: number,
@@ -2885,34 +2968,55 @@ export function HappyThread(props: {
         })
     }, [props.session])
 
+    const codexPlanProposalId = props.session.active && props.session.metadata?.capabilities?.concurrentClients
+        ? props.session.agentState?.codexPlanProposalId : null
+    const stableCallbacks = useStableChatCallbacks({
+        onRefresh: props.onRefresh,
+        onContinuePlan: props.onContinuePlan,
+        onRetryMessage: props.onRetryMessage,
+        onBranchConversation: props.onBranchConversation,
+        onForkConversation: props.onForkConversation,
+        onRewindConversation: props.onRewindConversation,
+        onShareTurn: handleShareTurn,
+        onNestedScrollFollowChange: handleNestedScrollFollowChange,
+        loadOlderMessagesPreservingScroll: loadOlderFromConsumer
+    })
+    const chatContextValue = useMemo<HappyChatContextValue>(() => ({
+        api: props.api,
+        sessionId: props.sessionId,
+        metadata: props.metadata,
+        terminalToolDisplayMode,
+        showSessionSummaryInChat,
+        inputTranslationEnabled: inputTranslation.enabled,
+        disabled: props.disabled,
+        onRefresh: stableCallbacks.onRefresh,
+        codexPlanProposalId,
+        onContinuePlan: props.onContinuePlan ? stableCallbacks.onContinuePlan : undefined,
+        onRetryMessage: props.onRetryMessage ? stableCallbacks.onRetryMessage : undefined,
+        historyActionPending: props.historyActionPending,
+        allowInactiveFork: props.allowInactiveFork,
+        onBranchConversation: props.onBranchConversation ? stableCallbacks.onBranchConversation : undefined,
+        onForkConversation: props.onForkConversation ? stableCallbacks.onForkConversation : undefined,
+        onRewindConversation: props.onRewindConversation ? stableCallbacks.onRewindConversation : undefined,
+        isLatestCompletedBoundary: props.isLatestCompletedBoundary,
+        assistantForkPoints: props.assistantForkPoints,
+        onShareTurn: stableCallbacks.onShareTurn,
+        hasMoreMessages: props.hasMoreMessages,
+        isSyncingTail: props.isSyncingTail,
+        isLoadingMoreMessages: props.isLoadingMoreMessages,
+        onNestedScrollFollowChange: stableCallbacks.onNestedScrollFollowChange,
+        loadOlderMessagesPreservingScroll: stableCallbacks.loadOlderMessagesPreservingScroll
+    }), [
+        props.api, props.sessionId, props.metadata, terminalToolDisplayMode, showSessionSummaryInChat,
+        inputTranslation.enabled, props.disabled, stableCallbacks, codexPlanProposalId,
+        Boolean(props.onContinuePlan), Boolean(props.onRetryMessage), props.historyActionPending,
+        props.allowInactiveFork, Boolean(props.onBranchConversation), Boolean(props.onForkConversation),
+        Boolean(props.onRewindConversation), props.isLatestCompletedBoundary, props.assistantForkPoints,
+        props.hasMoreMessages, props.isSyncingTail, props.isLoadingMoreMessages
+    ])
+
     return (
-        <HappyChatProvider codeWrapScroll={codeWrapScroll} value={{
-            api: props.api,
-            sessionId: props.sessionId,
-            metadata: props.metadata,
-            terminalToolDisplayMode,
-            showSessionSummaryInChat,
-            inputTranslationEnabled: inputTranslation.enabled,
-            disabled: props.disabled,
-            onRefresh: props.onRefresh,
-            codexPlanProposalId: props.session.active && props.session.metadata?.capabilities?.concurrentClients
-                ? props.session.agentState?.codexPlanProposalId : null,
-            onContinuePlan: props.onContinuePlan,
-            onRetryMessage: props.onRetryMessage,
-            historyActionPending: props.historyActionPending,
-            allowInactiveFork: props.allowInactiveFork,
-            onBranchConversation: props.onBranchConversation,
-            onForkConversation: props.onForkConversation,
-            onRewindConversation: props.onRewindConversation,
-            isLatestCompletedBoundary: props.isLatestCompletedBoundary,
-            assistantForkPoints: props.assistantForkPoints,
-            onShareTurn: handleShareTurn,
-            hasMoreMessages: props.hasMoreMessages,
-            isSyncingTail: props.isSyncingTail,
-            isLoadingMoreMessages: props.isLoadingMoreMessages,
-            onNestedScrollFollowChange: handleNestedScrollFollowChange,
-            loadOlderMessagesPreservingScroll: loadOlderFromConsumer
-        }}>
+        <HappyChatProvider codeWrapScroll={codeWrapScroll} value={chatContextValue}>
             <ThreadPrimitive.Root className="flex min-h-0 flex-1 flex-col relative">
                 {hasSearchTarget ? (
                     <div
@@ -2970,6 +3074,38 @@ export function HappyThread(props: {
                         <Spinner size="sm" label={null} className="text-current" />
                         <span>{t('misc.locatingMessage')}</span>
                     </div>
+                ) : loadStatus === 'failed' && props.rawMessagesCount > 0 ? (
+                    // Rows are on screen — the cache's, maybe behind — so the failure is not
+                    // an empty thread to stand out on its own: it is said over the rows, where
+                    // it stays whatever the list is scrolled to, with the way to try again.
+                    <div
+                        data-testid="messages-load-failed"
+                        role="status"
+                        aria-live="polite"
+                        className={`pointer-events-none absolute left-1/2 z-20 flex -translate-x-1/2 items-center gap-1.5 rounded-full border border-[var(--app-border)] bg-[var(--app-bg)]/90 px-2.5 py-1 text-xs text-[var(--app-hint)] shadow-sm backdrop-blur ${hasSearchTarget ? 'top-12' : 'top-3'}`}
+                    >
+                        <span>{t('message.loadFailedLatest')}</span>
+                        {props.onRetryLoad ? (
+                            <button
+                                type="button"
+                                onClick={props.onRetryLoad}
+                                className="pointer-events-auto rounded-full px-1.5 py-0.5 font-medium text-[var(--app-link)] hover:bg-[var(--app-secondary-bg)]"
+                            >
+                                {t('button.retry')}
+                            </button>
+                        ) : null}
+                    </div>
+                ) : loadStatus === 'retrying' && props.rawMessagesCount > 0 ? (
+                    // The next attempt is under way over the cache's rows: the notice stays, its button waits.
+                    <div
+                        data-testid="messages-load-failed"
+                        role="status"
+                        aria-live="polite"
+                        className={`pointer-events-none absolute left-1/2 z-20 flex -translate-x-1/2 items-center gap-1.5 rounded-full border border-[var(--app-border)] bg-[var(--app-bg)]/90 px-2.5 py-1 text-xs text-[var(--app-hint)] shadow-sm backdrop-blur ${hasSearchTarget ? 'top-12' : 'top-3'}`}
+                    >
+                        <Spinner size="sm" label={null} className="text-current" />
+                        <span>{t('message.retrying')}</span>
+                    </div>
                 ) : props.isCatchingUpFromCache && props.rawMessagesCount > 0 ? (
                     <div
                         data-testid="tail-sync-status"
@@ -3016,9 +3152,12 @@ export function HappyThread(props: {
                             <div ref={topSentinelRef} className="h-px w-full" aria-hidden="true" />
                             {showSkeleton ? (
                                 <MessageSkeleton />
+                            ) : loadFailed && props.rawMessagesCount === 0 ? (
+                                <MessageLoadFailure retrying={loadStatus === 'retrying'} onRetry={props.onRetryLoad} />
                             ) : (
                                 <>
-                                    {props.messagesWarning ? (
+                                    {/* A failed load is said in the app's words by its own card or pill; the error's line stays out of the thread. */}
+                                    {props.messagesWarning && !loadFailed ? (
                                         <div className="mb-3 rounded-md bg-amber-500/10 p-2 text-xs">
                                             {props.messagesWarning}
                                         </div>

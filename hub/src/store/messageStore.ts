@@ -74,6 +74,38 @@ export class MessageStore {
         this.db = db
     }
 
+    private tracksWindows = false
+
+    // A tail cursor cannot detect edits to earlier rows, e.g. live tool ticks.
+    // Issue a tag only for windows a client reads. SQLite invalidates the tag
+    // in the same transaction as a write, including bulk moves and rollbacks.
+    // TEMP objects belong to this connection and disappear on a Hub restart.
+    getWindowVersion(sessionId: string): string {
+        if (!this.tracksWindows) {
+            this.db.exec(`
+                CREATE TEMP TABLE IF NOT EXISTS message_window_tags (
+                    session_id TEXT PRIMARY KEY, tag TEXT NOT NULL
+                ) WITHOUT ROWID;
+                CREATE TEMP TRIGGER IF NOT EXISTS invalidate_window_insert AFTER INSERT ON main.messages
+                BEGIN DELETE FROM message_window_tags WHERE session_id = NEW.session_id; END;
+                CREATE TEMP TRIGGER IF NOT EXISTS invalidate_window_update AFTER UPDATE ON main.messages
+                BEGIN DELETE FROM message_window_tags WHERE session_id IN (OLD.session_id, NEW.session_id); END;
+                CREATE TEMP TRIGGER IF NOT EXISTS invalidate_window_delete AFTER DELETE ON main.messages
+                BEGIN DELETE FROM message_window_tags WHERE session_id = OLD.session_id; END;
+            `)
+            this.tracksWindows = true
+        }
+        // data_version also invalidates tags when another connection commits.
+        const read = prepareCached(this.db, `
+            SELECT tag || '.' || data_version AS version
+            FROM message_window_tags, pragma_data_version WHERE session_id = ?
+        `)
+        const cached = read.get(sessionId) as { version: string } | null
+        if (cached) return cached.version
+        prepareCached(this.db, 'INSERT INTO message_window_tags VALUES (?, hex(randomblob(16)))').run(sessionId)
+        return (read.get(sessionId) as { version: string }).version
+    }
+
     truncateOpenCodeRewind(sessionId: string, cutoffSeq: number, boundaryId: string): number {
         return truncateOpenCodeRewind(this.db, sessionId, cutoffSeq, boundaryId)
     }

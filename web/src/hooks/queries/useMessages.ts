@@ -1,4 +1,4 @@
-import { useCallback, useLayoutEffect, useState, useSyncExternalStore } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useState, useSyncExternalStore } from 'react'
 import type { ApiClient } from '@/api/client'
 import type { DecryptedMessage } from '@/types/api'
 import {
@@ -6,13 +6,17 @@ import {
     cancelOlderMessageLoad,
     fetchNewerMessages,
     fetchOlderMessages,
+    prefetchOlderMessages,
+    getMessageWindowLoadStatus,
     getMessageWindowState,
     loadMessageContext,
+    retryTailSyncMessages,
     setMessageWindowTargetLock,
     setMessageViewMode,
     subscribeMessageWindow,
     syncTailMessages,
     type MessageViewMode,
+    type MessageWindowLoadStatus,
     type MessageWindowState,
     type NewerLoadOutcome,
     type OlderLoadOutcome,
@@ -29,6 +33,7 @@ export const EMPTY_STATE: MessageWindowState = {
     preferLatestOnActivation: false,
     isLoadingMore: false,
     warning: null,
+    loadFailed: false,
     pendingGapRecovery: false,
     viewMode: 'tail',
     requiresLatestReset: false,
@@ -70,6 +75,14 @@ export function useMessages(
     loadMessageContext: (messageId: string) => Promise<boolean>
     cancelLoadMore: () => void
     refetch: () => Promise<void>
+    /**
+     * What the load of the window's messages looks like to the reader (see
+     * `getMessageWindowLoadStatus`): which of a conversation still loading,
+     * one that failed to load, and one that is empty is on screen.
+     */
+    loadStatus: MessageWindowLoadStatus
+    /** Load the window again after a failed load; the next automatic retries start their count over. */
+    retryLoad: () => Promise<void>
     setViewMode: (mode: MessageViewMode) => void
     jumpToTail: () => void
 } {
@@ -119,6 +132,16 @@ export function useMessages(
         }
     }, [api, sessionId, options.skipInitialTailSync])
 
+    // Wait for an actual move into history. Speculating on every open
+    // would compete with first paint and the SSE catch-up on slow links.
+    // Only warm windows from a Hub supporting compact history can speculate.
+    const canPrefetch = Boolean(state.windowVersion) && !options.skipInitialTailSync && state.viewMode === 'history'
+        && state.hasMore && !state.isSyncingTail && !state.isLoadingMore && !state.warning
+    useEffect(() => {
+        if (!api || !sessionId || !canPrefetch) return
+        return prefetchOlderMessages(api, sessionId)
+    }, [api, sessionId, canPrefetch, state.epoch, state.oldestSeq, state.historyVersion])
+
     const loadMore = useCallback(async (onBeforeApply?: (historyVersion: number) => boolean) => {
         if (!api || !sessionId) {
             return { kind: 'stopped', reason: 'unavailable' } as const
@@ -147,6 +170,11 @@ export function useMessages(
     const refetch = useCallback(async () => {
         if (!api || !sessionId) return
         await syncTailMessages(api, sessionId, { ensureAfterCurrent: true })
+    }, [api, sessionId])
+
+    const retryLoad = useCallback(async () => {
+        if (!api || !sessionId) return
+        await retryTailSyncMessages(api, sessionId)
     }, [api, sessionId])
 
     const setViewMode = useCallback((mode: MessageViewMode) => {
@@ -198,6 +226,10 @@ export function useMessages(
         loadMessageContext: loadMessageContextForSession,
         cancelLoadMore,
         refetch,
+        // A search-target open loads its page by itself and has no first page to wait for; nor is
+        // anything loaded without an api.
+        loadStatus: !api || options.skipInitialTailSync ? 'ready' : getMessageWindowLoadStatus(state),
+        retryLoad,
         setViewMode,
         jumpToTail,
     }

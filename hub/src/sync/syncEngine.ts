@@ -805,6 +805,14 @@ export class SyncEngine {
         return this.messageService.getMessages(sessionId, limit)
     }
 
+    getMessageWindowVersion(sessionId: string): string {
+        return this.store.messages.getWindowVersion(sessionId)
+    }
+
+    getMessageContent(sessionId: string, messageId: string): unknown {
+        return this.store.messages.getMessageById(sessionId, messageId)?.content ?? null
+    }
+
     getMessagesPage(
         sessionId: string,
         options: {

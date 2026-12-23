@@ -6,6 +6,7 @@
  * - #4  Zod error details exposed in response body (issues field)
  */
 import { describe, expect, it } from 'bun:test'
+import { Store } from '../../store'
 import { Hono } from 'hono'
 import type { SyncEngine } from '../../sync/syncEngine'
 import type { WebAppEnv } from '../middleware/auth'
@@ -23,7 +24,10 @@ type GetMessageContext = SyncEngine['getMessageContext']
 
 function createApp(opts: {
     active?: boolean
+    pendingCallId?: string
     sendMessage?: (sessionId: string, payload: unknown) => Promise<void>
+    getMessageContent?: SyncEngine['getMessageContent']
+    getMessageWindowVersion?: SyncEngine['getMessageWindowVersion']
     getMessagesPage?: GetMessagesPage
     getMessageContext?: GetMessageContext
     getQueuedState?: (sessionId: string, localIds: string[]) => {
@@ -70,12 +74,17 @@ function createApp(opts: {
         resolveSessionAccess: () => ({
             ok: true,
             sessionId: 'session-1',
-            session: { id: 'session-1', active: opts.active !== false }
+            session: {
+                id: 'session-1', active: opts.active !== false,
+                agentState: opts.pendingCallId ? { requests: { request: { toolCallId: opts.pendingCallId } } } : null
+            }
         }),
         sendMessage,
         getQueuedState,
         cancelQueuedMessage: async () => ({ status: 'cancelled' }),
         steerQueuedMessage: opts.steerQueuedMessage ?? (async () => ({ status: 'failed', error: 'Steer failed', localId: null })),
+        getMessageContent: opts.getMessageContent,
+        getMessageWindowVersion: opts.getMessageWindowVersion,
         getMessagesPage,
         getMessageContext,
     } as unknown as SyncEngine
@@ -560,5 +569,97 @@ describe('POST /api/sessions/:id/messages/:messageId/steer', () => {
         const body = await response.json() as { error: string; code: string }
         expect(body.error).toBe('Session is inactive')
         expect(body.code).toBe('session_inactive')
+    })
+})
+
+describe('web history preview', () => {
+    const command = 'a'.repeat(60_000)
+    const input = { command, command_actions: [{ type: 'unknown', command }] }
+    const content = { role: 'agent', content: { type: 'codex', data: {
+        type: 'tool-call', name: 'CodexBash', callId: 'call-1', input
+    } } }
+    const row = { id: 'm1', seq: 1, createdAt: 100, localId: null, content }
+    const page = {
+        direction: 'before' as const, limit: 200, epoch: 1, reset: false, hasMore: false,
+        nextBeforeAt: 100, nextBeforeSeq: 1, nextAfterAt: null, nextAfterSeq: null,
+        snapshotHeadSeq: 3, snapshotHeadAt: 300
+    }
+    const url = '/api/sessions/session-1/messages?beforeAt=300&beforeSeq=3'
+
+    it('keeps default clients lossless and resolves full command details in the authorized session', async () => {
+        const { app } = createApp({
+            getMessagesPage: () => ({ messages: [row], page }),
+            getMessageContent: (session, id) => session === 'session-1' && id === row.id ? content : null
+        })
+        const preview = await (await app.request(url + '&historyPreview=1')).text()
+        expect(preview.length).toBeLessThan(2000)
+        expect(preview).toContain('"__hapiHistoryId":"m1"')
+        expect(await (await app.request(url)).json()).toEqual({ messages: [row], page })
+        const detail = await app.request('/api/sessions/session-1/messages/m1/command')
+        expect(await detail.json()).toEqual({ callId: 'call-1', key: 'input', body: input })
+        expect((await app.request('/api/sessions/session-1/messages/unknown/command')).status).toBe(404)
+    })
+
+    it('never shortens a command waiting for approval', async () => {
+        const { app } = createApp({
+            pendingCallId: 'call-1',
+            getMessagesPage: () => ({ messages: [row], page })
+        })
+        expect(await (await app.request(url + '&historyPreview=1')).json()).toEqual({ messages: [row], page })
+    })
+
+    it('defers a large execution result even for a short command and serves its full output on demand', async () => {
+        const output = { type: 'exec_command_end', command: 'cat log', output: 'hello'.repeat(20_000), exit_code: 0 }
+        const data = { type: 'tool-call-result', callId: 'call-1', output }
+        const result = { role: 'agent', content: { type: 'codex', data } }
+        const { app } = createApp({
+            getMessagesPage: () => ({ messages: [{ ...row, content: result }], page }),
+            getMessageContent: () => result
+        })
+        const preview = await (await app.request(url + '&historyPreview=1')).text()
+        expect(preview.length).toBeLessThan(2000)
+        expect(preview).toContain('"exit_code":0')
+        const detail = await app.request('/api/sessions/session-1/messages/m1/command')
+        expect(await detail.json()).toEqual({ callId: 'call-1', key: 'output', body: output })
+    })
+
+    it('only attaches cache validation tags on opted-in tail requests', async () => {
+        const { app } = createApp({ getMessageWindowVersion: () => 'v1' })
+        const base = '/api/sessions/session-1/messages'
+        expect(await (await app.request(base)).text()).not.toContain('windowVersion')
+        expect(await (await app.request(base + '?windowVersion=1')).text()).toContain('"windowVersion":"v1"')
+        expect(await (await app.request(url + '&windowVersion=1')).text()).not.toContain('windowVersion')
+    })
+
+    it('preserves row order and JSON escaping, and leaves latest requests lossless', async () => {
+        const second = { ...row, id: 'm2', seq: 2, content: { text: '中文 "quoted"\n' } }
+        const { app } = createApp({ getMessagesPage: () => ({ messages: [row, second], page }) })
+        const response = await app.request(url + '&historyPreview=1')
+        expect(response.headers.get('content-type')).toContain('application/json')
+        expect(await response.json()).toEqual({ messages: [expect.objectContaining({ id: 'm1' }), second], page })
+        const latest = await app.request('/api/sessions/session-1/messages?historyPreview=1')
+        expect(await latest.json()).toEqual({ messages: [row, second], page })
+    })
+
+    it('reads compressed command output by session and message ID only', async () => {
+        const store = new Store(':memory:')
+        const session = store.sessions.getOrCreateSession('one', { path: '/one' }, null, 'default')
+        const other = store.sessions.getOrCreateSession('two', { path: '/two' }, null, 'default')
+        const output = { ...input, type: 'exec_command_end', stdout: 'done' }
+        const data = { type: 'tool-call-result', callId: 'call-1', output }
+        const message = store.messages.addMessage(session.id, { role: 'agent', content: { type: 'codex', data } })
+        expect(store.messages.getMessageById(other.id, message.id)).toBeNull()
+        const { app } = createApp({ getMessageContent: (_, id) => store.messages.getMessageById(session.id, id)?.content })
+        const response = await app.request('/api/sessions/session-1/messages/' + message.id + '/command')
+        expect(await response.json()).toEqual({ callId: 'call-1', key: 'output', body: output })
+    })
+
+    it('keeps the newest oversized row and advances the cursor by the delivered position only', async () => {
+        const huge = { ...row, id: 'large', seq: 2, invokedAt: 220, content: { text: 'x'.repeat(2_000_000) } }
+        const { app } = createApp({ getMessagesPage: () => ({ messages: [row, huge], page }) })
+        const response = await app.request(url + '&historyPreview=1')
+        expect(await response.json()).toEqual({
+            messages: [huge], page: { ...page, hasMore: true, nextBeforeAt: 220, nextBeforeSeq: 2 }
+        })
     })
 })

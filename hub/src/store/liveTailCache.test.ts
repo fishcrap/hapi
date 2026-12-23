@@ -41,6 +41,28 @@ function makeReasoning(streamId: string, text: string, live: boolean) {
 }
 
 describe('liveTailCache & cursor pagination', () => {
+    it('invalidates window tags for in-place tool edits, inserts and deletes in the same session', () => {
+        const store = makeStore()
+        const { id } = makeSession(store, 'window')
+        const other = makeSession(store, 'other')
+        const tag = () => store.messages.getWindowVersion(id)
+        const empty = tag()
+        expect(tag()).toBe(empty)
+        store.messages.addMessage(other.id, makeReasoning('stream-a', 'other', true))
+        expect(tag()).toBe(empty)
+        const first = store.messages.upsertToolCallMessage(id, makeToolCall('live', 'pending'), 'live')
+        const pending = tag()
+        expect(pending).not.toBe(empty)
+        const updated = store.messages.upsertToolCallMessage(id, makeToolCall('live', 'completed'), 'live')
+        expect(updated.message.id).toBe(first.message.id)
+        expect(tag()).not.toBe(pending)
+        store.messages.addMessage(id, makeReasoning('stream-a', 'thinking', true))
+        const reasoning = tag()
+        store.messages.deleteLiveReasoningSnapshots(id, 'stream-a')
+        expect(tag()).not.toBe(reasoning)
+        store.close()
+    })
+
     it('keeps repeated tool-call upserts and reasoning replacements consistent on a 500-message session', () => {
         const store = makeStore()
         const session = makeSession(store, 'tail-large-session')

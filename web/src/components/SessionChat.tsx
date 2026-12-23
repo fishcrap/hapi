@@ -67,6 +67,7 @@ import { formatRelativeTime } from '@/lib/relativeTime'
 import { ScratchlistMigrationBanner } from '@/components/AssistantChat/ScratchlistMigrationBanner'
 import { assignThreadMessageIds, findLatestCompletedBoundaryId, useHappyRuntime } from '@/lib/assistant-runtime'
 import { resolveAssistantForkPointsForCanonicalBlocks } from '@/lib/assistant-fork-points'
+import { useStableForkPoints } from '@/lib/stable-entries'
 import {
     getRestoredComposerSendIntent,
     resolveMessageDeliveryMode,
@@ -77,7 +78,7 @@ import { hasActiveSteeringTurn } from '@hapi/protocol'
 import { AGY_MODEL_LABELS, AGY_MODEL_PRESETS, getAgyModelChoices, splitAgyModelSelection, getClaudeEffortLevelsForModel, resolveClaudeEffortForModel } from '@hapi/protocol'
 import { getClaudeCatalogOptions } from '@/components/AssistantChat/modelOptions'
 import { createAttachmentAdapter } from '@/lib/attachmentAdapter'
-import { rewindMessageWindow, type OlderLoadOutcome } from '@/lib/message-window-store'
+import { rewindMessageWindow, type MessageWindowLoadStatus, type OlderLoadOutcome } from '@/lib/message-window-store'
 import { ShareSeedConsumer } from '@/components/ShareSeedConsumer'
 import {
     createScratchlistAttachmentAdapter,
@@ -686,6 +687,10 @@ type SessionChatProps = {
     reopenHint?: string
     messages: DecryptedMessage[]
     messagesWarning: string | null
+    /** What the load of the messages looks like to the reader: loading, failed, empty, ready. */
+    messagesLoadStatus?: MessageWindowLoadStatus
+    /** Load the messages again after a failed load. */
+    onRetryLoad?: () => void
     hasMoreMessages: boolean
     hasMoreNewerMessages?: boolean
     isSyncingTail: boolean
@@ -1909,7 +1914,7 @@ function SessionChatInner(props: SessionChatProps) {
             isRunning: props.session.thinking }
     )
 
-    const assistantForkPoints = useMemo(
+    const computedForkPoints = useMemo(
         // Resolve against the canonical thread: concise filtering hides
         // compact-summary/system/CLI boundaries and would bridge an
         // assistant fork point across them.
@@ -1923,6 +1928,16 @@ function SessionChatInner(props: SessionChatProps) {
         [reconciled.blocks, props.hasMoreMessages, toolGroupingMode, codexExplorationCollapsed,
             props.session.metadata?.conversationHistoryPoints]
     )
+    const assistantForkPoints = useStableForkPoints(computedForkPoints)
+    const handleContinuePlan = useCallback(() => {
+        focusComposerRef.current?.()
+    }, [])
+    const handleBranchConversation = useCallback((messageLocalId?: string, messageId?: string) => {
+        setBranchPoint({ messageLocalId, messageId })
+    }, [])
+    const canBranchConversation = Boolean(props.session.metadata?.machineId)
+        && (!props.session.active || !controlledByUser)
+        && ['claude', 'codex'].includes(props.session.metadata?.flavor ?? 'claude')
     const isLatestCompletedBoundary = useCallback((messageId: string) => {
         return latestCompletedBoundaryId === messageId
     }, [latestCompletedBoundaryId])
@@ -2496,10 +2511,9 @@ function SessionChatInner(props: SessionChatProps) {
                             && Boolean(props.session.metadata?.codexSessionId && props.session.metadata?.machineId)}
                         onRefresh={props.onRefresh}
                         onRetryMessage={props.onRetryMessage}
-                        onContinuePlan={() => focusComposerRef.current?.()}
+                        onContinuePlan={handleContinuePlan}
                         historyActionPending={forkFlow.loading || historyActionPending}
-                        onBranchConversation={Boolean(props.session.metadata?.machineId) && (!props.session.active || !controlledByUser) && ['claude', 'codex'].includes(props.session.metadata?.flavor ?? 'claude')
-                            ? (messageLocalId, messageId) => setBranchPoint({ messageLocalId, messageId }) : undefined}
+                        onBranchConversation={canBranchConversation ? handleBranchConversation : undefined}
                         onForkConversation={controlledByUser && !sessionInactive ? undefined : onForkConversation}
                         onRewindConversation={controlledByUser ? undefined : onRewindConversation}
                         isLatestCompletedBoundary={isLatestCompletedBoundary}
@@ -2511,6 +2525,8 @@ function SessionChatInner(props: SessionChatProps) {
                         isCatchingUpFromCache={props.isCatchingUpFromCache}
                         cachedTailFirstFrame={props.cachedTailFirstFrame}
                         messagesWarning={props.messagesWarning}
+                        loadStatus={props.messagesLoadStatus}
+                        onRetryLoad={props.onRetryLoad}
                         hasMoreMessages={props.hasMoreMessages}
                         hasMoreNewerMessages={props.hasMoreNewerMessages}
                         isLoadingMoreMessages={props.isLoadingMoreMessages}

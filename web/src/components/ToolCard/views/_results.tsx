@@ -564,6 +564,13 @@ const CodexBashResultView: ToolViewComponent = (props: ToolViewProps) => {
 
     const display = extractCodexBashDisplay(result)
     if (display) {
+        // The dialog loads the complete output. Never copy an abbreviated
+        // inline result as if it were the command's full stdout or stderr.
+        const isPreview = isObject(result) && typeof result.__hapiHistoryId === 'string'
+        const codeProps = {
+            ...resultCodeBlockProps(props.surface, props.surface === 'inline'),
+            showCopyButton: !isPreview
+        }
         const stdout = display.stdout?.trimEnd() ?? ''
         const stderr = display.stderr?.trimEnd() ?? ''
         return (
@@ -572,13 +579,13 @@ const CodexBashResultView: ToolViewComponent = (props: ToolViewProps) => {
                     <ResultMetaPill>
                         {display.exitCode !== null ? `exit ${display.exitCode}` : display.status ?? 'completed'}
                     </ResultMetaPill>
-                    {stdout ? <CodeBlock code={stdout} language="text" title="stdout" {...resultCodeBlockProps(props.surface, props.surface === 'inline')} /> : null}
-                    {stderr ? <CodeBlock code={stderr} language="text" title="stderr" {...resultCodeBlockProps(props.surface, props.surface === 'inline')} /> : null}
+                    {stdout ? <CodeBlock code={stdout} language="text" title="stdout" {...codeProps} /> : null}
+                    {stderr ? <CodeBlock code={stderr} language="text" title="stderr" {...codeProps} /> : null}
                     {!stdout && !stderr ? (
                         <ResultStatusPill text={display.exitCode === 0 || display.status === 'completed' ? 'Done' : '(no output)'} />
                     ) : null}
                 </div>
-                <RawJsonDevOnly value={result} surface={props.surface} />
+                {!isPreview ? <RawJsonDevOnly value={result} surface={props.surface} /> : null}
             </>
         )
     }
