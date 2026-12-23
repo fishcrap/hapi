@@ -2960,6 +2960,57 @@ describe('gap recovery', () => {
         expect(getMessageWindowState(id).messages[0].content).toEqual(changed.messages[0].content)
     })
 
+    it.each([false, true])('reconciles changes in one cursor response, including in-place edits (%s)', async (edited) => {
+        const id = sessionId('verified-delta-' + edited)
+        const call = toolCallRow('call-row', 10, 1_000, 'in_progress')
+        const next = makeAgentMessage({ id: 'after', seq: 11, at: 1_100 })
+        const latest = latestResponse([call], { epoch: 1 })
+        latest.page.windowVersion = 'initial'
+        const delta = afterResponse([next], {
+            epoch: 1, nextAfterAt: 1100, nextAfterSeq: 11, snapshotHeadAt: 1100, snapshotHeadSeq: 11
+        })
+        const completed = toolCallRow('call-row', 10, 1_000, 'completed')
+        delta.page.windowVersion = 'verified'
+        delta.windowUpdates = edited ? [completed] : []
+        const get = vi.fn().mockResolvedValueOnce(latest).mockResolvedValueOnce(delta)
+            .mockResolvedValueOnce({ page: delta.page, messages: [] })
+        const api = createApi(get)
+        await syncTailMessages(api, id)
+        activateMessageWindow(id)
+        await syncTailMessages(api, id)
+        expect(get).toHaveBeenCalledTimes(2)
+        expect(get.mock.calls[1][1]).toMatchObject({ sinceWindowVersion: 'initial', afterSeq: 10 })
+        expect(getMessageWindowState(id)).toMatchObject({
+            windowVersion: 'verified', pendingGapRecovery: false, preferLatestOnActivation: false,
+            isSyncingTail: false, messages: [edited ? completed : call, next]
+        })
+        await recoverWindowAfterGapResume(api, id)
+        expect(get.mock.calls[2][1]).toMatchObject({ sinceWindowVersion: 'verified', afterSeq: 11 })
+        expect(get).toHaveBeenCalledTimes(3)
+    })
+
+    it('keeps a live update that arrives while an older repair is in flight', async () => {
+        const id = sessionId('live-vs-window-repair')
+        const call = toolCallRow('call-row', 10, 1_000, 'in_progress')
+        const latest = latestResponse([call], { epoch: 1 })
+        latest.page.windowVersion = 'initial'
+        const repair = deferred<MessagesResponse>()
+        const get = vi.fn().mockResolvedValueOnce(latest).mockReturnValueOnce(repair.promise)
+        const api = createApi(get)
+        await syncTailMessages(api, id)
+        const run = recoverWindowAfterGapResume(api, id)
+        const completed = toolCallRow('call-row', 10, 1_000, 'completed')
+        ingestIncomingMessages(id, [completed])
+        const delta = afterResponse([], {
+            epoch: 1, nextAfterAt: 1000, nextAfterSeq: 10, snapshotHeadAt: 1000, snapshotHeadSeq: 10
+        })
+        delta.page.windowVersion = 'changed'
+        repair.resolve({ ...delta, windowUpdates: [call] })
+        await run
+        expect(get).toHaveBeenCalledTimes(2)
+        expect(mergedContentOf(getMessageWindowState(id))).toEqual(completed.content)
+    })
+
     it('checks in-place changes against the last fully reconciled version', async () => {
         const id = sessionId('tagged-tool-change')
         const stale = toolCallRow('call-row', 10, 1_000, 'in_progress')

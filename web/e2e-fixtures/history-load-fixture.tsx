@@ -136,6 +136,7 @@ const epochBump = fixtureParams.has('epochBump')
 const coldInitial = fixtureParams.has('coldInitial')
 const slowBefore = fixtureParams.has('slowBefore')
 const versioned = fixtureParams.has('versioned')
+const changedTail = versioned && fixtureParams.has('changedTail')
 const cachedReentry = fixtureParams.has('cachedReentry')
 const holdLatest = fixtureParams.has('holdLatest')
 if (sessionSwitch) {
@@ -353,7 +354,7 @@ const allMessages: DecryptedMessage[] = Array.from({ length: TOTAL_MESSAGES }, (
 })
 
 if (cachedReentry) {
-    const cachedMessages = allMessages.slice(-200)
+    const cachedMessages = changedTail ? allMessages.slice(-228, -28) : allMessages.slice(-200)
     const cachedOldest = cachedMessages[0]
     const cachedNewest = cachedMessages.at(-1)
     if (!cachedOldest || !cachedNewest) throw new Error('Expected cached fixture messages')
@@ -404,6 +405,7 @@ const fakeApi = {
         beforeSeq?: number | null
         afterAt?: number | null
         afterSeq?: number | null
+        sinceWindowVersion?: string
     }): Promise<MessagesResponse> => {
         const sourceMessages = sessionSwitch
             ? (sessionMessagesById[requestedSessionId] ?? [])
@@ -434,10 +436,12 @@ const fakeApi = {
         }
 
         if (direction === 'after' && versioned) {
+            if (changedTail && latestResponseGate) await latestResponseGate
             return {
-                messages: [],
+                messages: sourceMessages.filter(m => (m.seq ?? 0) > (query.afterSeq ?? 0)),
+                ...(changedTail && query.sinceWindowVersion === 'fixture-tag' ? { windowUpdates: [] } : {}),
                 page: pageFrom(sourceMessages, {
-                    direction: 'after', limit, windowVersion: 'fixture-tag',
+                    direction: 'after', limit, windowVersion: changedTail ? 'next-tag' : 'fixture-tag',
                     nextBeforeSeq: null, nextBeforeAt: null
                 })
             }
@@ -518,6 +522,7 @@ function FixtureThreadSession(props: { activeSessionId: string }) {
         warning,
         isSyncingTail,
         cachedTailFirstFrame,
+        isCatchingUpFromCache,
         isLoadingMore,
         hasMore,
         messagesVersion,
@@ -587,6 +592,7 @@ function FixtureThreadSession(props: { activeSessionId: string }) {
                 onViewModeChange={setViewMode}
                 isSyncingTail={isSyncingTail}
                 cachedTailFirstFrame={cachedTailFirstFrame}
+                isCatchingUpFromCache={isCatchingUpFromCache}
                 messagesWarning={warning}
                 hasMoreMessages={hasMore}
                 isLoadingMoreMessages={isLoadingMore}

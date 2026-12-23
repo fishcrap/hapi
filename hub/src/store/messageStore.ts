@@ -67,6 +67,10 @@ import {
     type SessionMessageContentSearchResult
 } from './messageContentSearch'
 
+// Keep identifiers only. Older clients and windows that outlive the log
+// still use the full authoritative page.
+const WINDOW_CHANGE_LIMIT = 256
+
 export class MessageStore {
     private readonly db: Database
 
@@ -76,19 +80,38 @@ export class MessageStore {
 
     private tracksWindows = false
 
-    // A tail cursor cannot detect edits to earlier rows, e.g. live tool ticks.
-    // Issue a tag only for windows a client reads. SQLite invalidates the tag
-    // in the same transaction as a write, including bulk moves and rollbacks.
-    // TEMP objects belong to this connection and disappear on a Hub restart.
+    // The cursor alone misses tool ticks and edits to queued messages. Track
+    // changed IDs transactionally for windows a web client has actually read.
+    // A delete or move invalidates the entire chain, as does restarting the Hub.
     getWindowVersion(sessionId: string): string {
         if (!this.tracksWindows) {
+            const recordChange = `
+                UPDATE message_window_tags SET revision = revision + 1 WHERE session_id = NEW.session_id;
+                INSERT INTO message_window_changes (session_id, revision, message_id)
+                    SELECT session_id, revision, NEW.id FROM message_window_tags WHERE session_id = NEW.session_id;
+                DELETE FROM message_window_changes WHERE session_id = NEW.session_id AND revision <= (
+                    SELECT revision - ${WINDOW_CHANGE_LIMIT} FROM message_window_tags WHERE session_id = NEW.session_id
+                );
+            `
             this.db.exec(`
                 CREATE TEMP TABLE IF NOT EXISTS message_window_tags (
-                    session_id TEXT PRIMARY KEY, tag TEXT NOT NULL
+                    session_id TEXT PRIMARY KEY, tag TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 0
                 ) WITHOUT ROWID;
-                CREATE TEMP TRIGGER IF NOT EXISTS invalidate_window_insert AFTER INSERT ON main.messages
-                BEGIN DELETE FROM message_window_tags WHERE session_id = NEW.session_id; END;
-                CREATE TEMP TRIGGER IF NOT EXISTS invalidate_window_update AFTER UPDATE ON main.messages
+                CREATE TEMP TABLE IF NOT EXISTS message_window_changes (
+                    session_id TEXT NOT NULL, revision INTEGER NOT NULL, message_id TEXT NOT NULL,
+                    PRIMARY KEY(session_id, revision)
+                ) WITHOUT ROWID;
+                CREATE TEMP TRIGGER IF NOT EXISTS clear_window_changes AFTER DELETE ON message_window_tags
+                BEGIN DELETE FROM message_window_changes WHERE session_id = OLD.session_id; END;
+                CREATE TEMP TRIGGER IF NOT EXISTS track_window_insert AFTER INSERT ON main.messages
+                WHEN EXISTS (SELECT 1 FROM message_window_tags WHERE session_id = NEW.session_id)
+                BEGIN ${recordChange} END;
+                CREATE TEMP TRIGGER IF NOT EXISTS track_window_update AFTER UPDATE ON main.messages
+                WHEN OLD.session_id = NEW.session_id AND OLD.id = NEW.id
+                    AND EXISTS (SELECT 1 FROM message_window_tags WHERE session_id = NEW.session_id)
+                BEGIN ${recordChange} END;
+                CREATE TEMP TRIGGER IF NOT EXISTS invalidate_window_move AFTER UPDATE OF session_id, id ON main.messages
+                WHEN OLD.session_id != NEW.session_id OR OLD.id != NEW.id
                 BEGIN DELETE FROM message_window_tags WHERE session_id IN (OLD.session_id, NEW.session_id); END;
                 CREATE TEMP TRIGGER IF NOT EXISTS invalidate_window_delete AFTER DELETE ON main.messages
                 BEGIN DELETE FROM message_window_tags WHERE session_id = OLD.session_id; END;
@@ -97,13 +120,36 @@ export class MessageStore {
         }
         // data_version also invalidates tags when another connection commits.
         const read = prepareCached(this.db, `
-            SELECT tag || '.' || data_version AS version
+            SELECT tag || '.' || data_version || '.' || revision AS version
             FROM message_window_tags, pragma_data_version WHERE session_id = ?
         `)
         const cached = read.get(sessionId) as { version: string } | null
         if (cached) return cached.version
-        prepareCached(this.db, 'INSERT INTO message_window_tags VALUES (?, hex(randomblob(16)))').run(sessionId)
+        prepareCached(this.db, 'INSERT INTO message_window_tags (session_id, tag) VALUES (?, hex(randomblob(16)))').run(sessionId)
         return (read.get(sessionId) as { version: string }).version
+    }
+
+    // null means we cannot prove continuity. An empty array proves that the
+    // cursor page already delivered every change.
+    getWindowChanges(sessionId: string, since: string, current: string, delivered: ReadonlySet<string>): StoredMessage[] | null {
+        const prefix = current.slice(0, current.lastIndexOf('.') + 1)
+        if (!since.startsWith(prefix)) return null
+        const start = Number(since.slice(prefix.length))
+        const count = Number(current.slice(prefix.length)) - start
+        if (!Number.isSafeInteger(start) || start < 0 || count <= 0 || count > WINDOW_CHANGE_LIMIT) return null
+        const rows = prepareCached(this.db, `
+            SELECT message_id FROM message_window_changes WHERE session_id = ? AND revision > ?
+        `).all(sessionId, start) as { message_id: string }[]
+        if (rows.length !== count) return null
+        const changed = new Set(rows.map(row => row.message_id).filter(id => !delivered.has(id)))
+        if (changed.size > 64) return null
+        const updates: StoredMessage[] = []
+        for (const id of changed) {
+            const message = this.getMessageById(sessionId, id)
+            if (!message) return null
+            updates.push(message)
+        }
+        return updates
     }
 
     truncateOpenCodeRewind(sessionId: string, cutoffSeq: number, boundaryId: string): number {

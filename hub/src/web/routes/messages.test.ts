@@ -28,6 +28,7 @@ function createApp(opts: {
     sendMessage?: (sessionId: string, payload: unknown) => Promise<void>
     getMessageContent?: SyncEngine['getMessageContent']
     getMessageWindowVersion?: SyncEngine['getMessageWindowVersion']
+    getWindowUpdates?: SyncEngine['getWindowUpdates']
     getMessagesPage?: GetMessagesPage
     getMessageContext?: GetMessageContext
     getQueuedState?: (sessionId: string, localIds: string[]) => {
@@ -85,6 +86,7 @@ function createApp(opts: {
         steerQueuedMessage: opts.steerQueuedMessage ?? (async () => ({ status: 'failed', error: 'Steer failed', localId: null })),
         getMessageContent: opts.getMessageContent,
         getMessageWindowVersion: opts.getMessageWindowVersion,
+        getWindowUpdates: opts.getWindowUpdates,
         getMessagesPage,
         getMessageContext,
     } as unknown as SyncEngine
@@ -621,6 +623,30 @@ describe('web history preview', () => {
         expect(preview).toContain('"exit_code":0')
         const detail = await app.request('/api/sessions/session-1/messages/m1/command')
         expect(await detail.json()).toEqual({ callId: 'call-1', key: 'output', body: output })
+    })
+
+    it('certifies edits only for an opted-in catch-up that reaches the current head', async () => {
+        let more = false
+        const { app } = createApp({
+            getMessageWindowVersion: () => 'current',
+            getMessagesPage: () => ({
+                messages: [],
+                page: { ...page, direction: 'after', hasMore: more, nextAfterSeq: 3, nextAfterAt: 300 }
+            }),
+            getWindowUpdates: (id, since, version) => {
+                expect(id).toBe('session-1')
+                expect(version).toBe('current')
+                return since === 'previous' ? [row] : null
+            }
+        })
+        const path = '/api/sessions/session-1/messages?afterAt=300&afterSeq=3&epoch=1&windowVersion=1'
+        const fetchPage = async (query: string) => (await app.request(path + query)).json()
+        expect(await fetchPage('')).not.toHaveProperty('windowUpdates')
+        expect(await fetchPage('&sinceWindowVersion=expired')).not.toHaveProperty('windowUpdates')
+        expect(await fetchPage('&sinceWindowVersion=previous')).toMatchObject({ windowUpdates: [row] })
+        expect(await fetchPage('&sinceWindowVersion=previous&untilAt=300&untilSeq=3')).not.toHaveProperty('windowUpdates')
+        more = true
+        expect(await fetchPage('&sinceWindowVersion=previous')).not.toHaveProperty('windowUpdates')
     })
 
     it('only attaches cache validation tags on opted-in tail requests', async () => {

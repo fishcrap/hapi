@@ -178,6 +178,9 @@ export type SessionContentMatchesResponse = {
 export type SessionResponse = { session: Session }
 export type MessagesResponse = {
     messages: DecryptedMessage[]
+    /** Complete changes outside this cursor page, including edits to existing rows.
+     * Absent when a full reconciliation is still required. */
+    windowUpdates?: DecryptedMessage[]
     page: {
         /** Opaque, session-scoped validation of the web client's cached message window. */
         windowVersion?: string

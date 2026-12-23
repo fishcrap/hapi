@@ -60,6 +60,19 @@ test('unchanged tagged cache reopens at the tail and only prefetches when browsi
     expect(await page.evaluate(() => window.__probe.requests.filter(r => r.beforeSeq === 1001).length)).toBe(1)
 })
 
+test('cached re-entry displays 28 new messages without downloading a full latest page', async ({ page }) => {
+    await page.goto('/e2e-fixtures/history-load-fixture.html?cachedReentry=1&versioned=1&changedTail=1&holdLatest=1')
+    await expect(page.getByText('Fixture message 1172', { exact: true })).toBeInViewport()
+    await expect(page.getByTestId('tail-sync-status')).toBeVisible()
+    await page.evaluate(() => window.__probe.releaseLatest())
+    await expect(page.getByTestId('tail-sync-status')).toHaveCount(0)
+    await expect(page.getByText('Fixture message 1200', { exact: true })).toBeInViewport()
+    expect(await page.evaluate(() => window.__probe.windowState())).toMatchObject({
+        messageCount: 228, oldestSeq: 973, newestSeq: 1200
+    })
+    expect(await page.evaluate(() => window.__probe.requests.map(r => r.direction))).toEqual(['after'])
+})
+
 test('cached re-entry resumes an upward history gesture after latest refresh completes', async ({ page }) => {
     await page.goto('/e2e-fixtures/history-load-fixture.html?cachedReentry=1&holdLatest=1')
     const viewport = page.locator('.app-scroll-y')

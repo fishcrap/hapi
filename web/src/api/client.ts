@@ -694,6 +694,7 @@ export class ApiClient {
             afterAt?: number | null
             untilSeq?: number | null
             untilAt?: number | null
+            sinceWindowVersion?: string
             epoch?: number | null
             limit?: number
         },
@@ -711,6 +712,7 @@ export class ApiClient {
         }
         if (options.afterAt !== undefined && options.afterAt !== null) {
             params.set('afterAt', `${options.afterAt}`)
+            if (options.sinceWindowVersion) params.set('sinceWindowVersion', options.sinceWindowVersion)
         }
         if (options.afterSeq !== undefined && options.afterSeq !== null) {
             params.set('afterSeq', `${options.afterSeq}`)

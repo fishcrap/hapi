@@ -46,6 +46,14 @@ export function createMessagesRoutes(getSyncEngine: () => SyncEngine | null): Ho
             epoch: parsed.data.epoch ?? null
         })
         if (windowVersion) response.page.windowVersion = windowVersion
+        const since = c.req.query('sinceWindowVersion')
+        // Never certify a partial interval or a response spanning a reset.
+        if (after && !until && windowVersion && since && since.length <= 96 && since !== windowVersion
+            && response.page.direction === 'after' && !response.page.reset && !response.page.hasMore
+            && response.page.epoch === parsed.data.epoch) {
+            const updates = engine.getWindowUpdates(sessionId, since, windowVersion, response.messages)
+            if (updates !== null) response.windowUpdates = updates
+        }
         // Latest and live pages retain complete commands for active tools.
         if (before && c.req.query('historyPreview') === '1') {
             // Approval decisions must always see the actual command.

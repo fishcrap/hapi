@@ -809,6 +809,10 @@ export class SyncEngine {
         return this.store.messages.getWindowVersion(sessionId)
     }
 
+    getWindowUpdates(sessionId: string, since: string, current: string, delivered: DecryptedMessage[]): DecryptedMessage[] | null {
+        return this.messageService.getWindowUpdates(sessionId, since, current, delivered)
+    }
+
     getMessageContent(sessionId: string, messageId: string): unknown {
         return this.store.messages.getMessageById(sessionId, messageId)?.content ?? null
     }

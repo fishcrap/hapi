@@ -1342,7 +1342,9 @@ async function runTailSync(api: ApiClient, sessionId: string): Promise<void> {
         let catchUpReset = false
         while (true) {
             const requestBaseline = new Map(getState(sessionId).messages.map((message) => [message.id, message]))
+            const since = pendingGapRecovery && until === null ? initial.windowVersion : undefined
             const response = await requestTailSyncPage(supersededBy, (signal) => api.getMessages(sessionId, {
+                ...(since ? { sinceWindowVersion: since } : {}),
                 afterAt: after.at,
                 afterSeq: after.seq,
                 untilAt: until?.at ?? null,
@@ -1355,8 +1357,7 @@ async function runTailSync(api: ApiClient, sessionId: string): Promise<void> {
             // Matching session tags prove there were no in-place edits either.
             // Missing tags, changed epochs, a moving head or a partial catch-up
             // all use the regular gap repair, including the retained tool sweep.
-            if (pendingGapRecovery && until === null && initial.windowVersion
-                && response.page.windowVersion === initial.windowVersion
+            if (since && response.page.windowVersion === since
                 && response.page.direction === 'after' && !response.page.reset
                 && response.page.epoch === initial.epoch && !response.page.hasMore
                 && response.messages.length === 0
@@ -1387,9 +1388,25 @@ async function runTailSync(api: ApiClient, sessionId: string): Promise<void> {
                 until = snapshotHead
             }
 
+            // On a complete delta the Hub can also account for edits at or
+            // before the cursor. Missing coverage still requires a latest page.
+            const updates = since && response.page.windowVersion && response.page.direction === 'after'
+                && response.page.epoch === initial.epoch && !response.page.hasMore
+                && nextAfter && snapshotHead && comparePosition(nextAfter, snapshotHead) === 0
+                ? response.windowUpdates : undefined
             updateState(sessionId, (previous) => {
                 if (previous.syncGeneration !== generation) return previous
-                const merged = mergeIntoWindow(previous, response.messages, {
+                let incoming = response.messages
+                if (updates) {
+                    const current = new Map(previous.messages.map(row => [row.id, row]))
+                    const oldest = readPosition(previous.oldestPositionAt, previous.oldestPositionSeq)
+                    incoming = [...incoming, ...updates.filter(row => {
+                        const position = messagePosition(row)
+                        return requestBaseline.has(row.id) || isQueuedForInvocation(row)
+                            || (oldest && position && comparePosition(position, oldest) >= 0)
+                    })].filter(row => current.get(row.id) === requestBaseline.get(row.id))
+                }
+                const merged = mergeIntoWindow(previous, incoming, {
                     advanceTailRevision: true
                 })
                 if (merged.requiresLatestReset) {
@@ -1403,6 +1420,11 @@ async function runTailSync(api: ApiClient, sessionId: string): Promise<void> {
                     ? (comparePosition(nextAfter, currentNewest) >= 0 ? nextAfter : currentNewest)
                     : nextAfter ?? currentNewest
                 return buildState(merged, {
+                    ...(updates ? {
+                        windowVersion: response.page.windowVersion,
+                        pendingGapRecovery: false,
+                        preferLatestOnActivation: false
+                    } : {}),
                     readThroughRevision: Math.max(merged.readThroughRevision ?? 0, response.page.readThroughRevision ?? 0,
                         ...merged.messages.map(message => message.contentRevision ?? 0)),
                     epoch: response.page.epoch,
@@ -1413,6 +1435,10 @@ async function runTailSync(api: ApiClient, sessionId: string): Promise<void> {
             })
 
             const current = getState(sessionId)
+            if (updates && !current.requiresLatestReset) {
+                finishTailSync(sessionId, generation, null)
+                return
+            }
             if (
                 current.requiresLatestReset
                 || (current.preferLatestOnActivation && !preferLatestOnActivation)
