@@ -10,6 +10,7 @@ import { ForkArchivedCodexRequestSchema } from '@hapi/protocol/apiTypes'
 import { configuration } from '@/configuration'
 import type { ClientToServerEvents, ServerToClientEvents, Update, UpdateMachineBody } from '@hapi/protocol'
 import {
+    AgentQuotasRequestSchema,
     ArchiveCodexSessionRpcRequestSchema,
     ListCodexSessionsRpcRequestSchema,
     ListOpencodeSessionsRpcRequestSchema,
@@ -97,6 +98,7 @@ import {
 } from '@hapi/protocol/usageQuery'
 import { UsageQueryService } from '@/usageQuery/service'
 import { getAgentQuotasResponse } from '@/agent/agentQuotas'
+import { readSettings } from '@/persistence'
 
 export { normalizeWindowsDriveRoot } from './machinePathPolicy'
 
@@ -211,10 +213,7 @@ export class ApiMachineClient {
         })
 
         registerCommonHandlers(this.rpcHandlerManager, getInvokedCwd())
-        registerWorkspaceFileHandlers(this.rpcHandlerManager, {
-            resolveForCheck: (path) => this.pathPolicy.resolveForCheck(path),
-            isWithinSpawnRoots: (path) => this.pathPolicy.isWithinSpawnRoots(path),
-        })
+        registerWorkspaceFileHandlers(this.rpcHandlerManager, this.pathPolicy)
 
         // Only the machine daemon answers `<machineId>:listAgyModels`, so it is
         // the one process that can tell the hub its catalog moved.
@@ -261,7 +260,14 @@ export class ApiMachineClient {
 
         this.rpcHandlerManager.registerHandler<AgentQuotasRequest, AgentQuotasResponse>(
             RPC_METHODS.AgentQuotas,
-            async (params) => await getAgentQuotasResponse({ refresh: params?.refresh === true })
+            async (params) => {
+                const request = AgentQuotasRequestSchema.parse(params ?? {})
+                const settings = await readSettings()
+                return await getAgentQuotasResponse({
+                    ...request,
+                    enableClaudeQuotaProbe: settings?.enableClaudeQuotaProbe === true
+                })
+            }
         )
 
         this.rpcHandlerManager.registerHandler<PathExistsRequest, PathExistsResponse>(RPC_METHODS.PathExists, async (params) => {

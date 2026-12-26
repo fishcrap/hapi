@@ -7,7 +7,7 @@ import { promisify } from 'node:util'
 import { RPC_METHODS } from '@hapi/protocol/rpcMethods'
 import { RpcHandlerManager } from '@/api/rpc/RpcHandlerManager'
 import { MachinePathPolicy } from '@/api/machinePathPolicy'
-import { MAX_WORKSPACE_FILE_BYTES, registerWorkspaceFileHandlers, type WorkspaceFilePathPolicy } from './workspaceFileHandlers'
+import { FILE_PREVIEW_PAGE_BYTES, MAX_WORKSPACE_FILE_BYTES, registerWorkspaceFileHandlers, type WorkspaceFilePathPolicy } from './workspaceFileHandlers'
 
 const execFileAsync = promisify(execFile)
 
@@ -168,6 +168,50 @@ describe('workspace file RPC handlers', () => {
         }
     })
 
+    it('previews a large log outside the session directory in bounded UTF-8 pages', async () => {
+        const path = join(rootDir, 'evaluation-service.log')
+        const prefix = 'a'.repeat(FILE_PREVIEW_PAGE_BYTES - 1)
+        const text = prefix + '桥\n' + 'b'.repeat(3 * 1024 * 1024)
+        await writeFile(path, text)
+        const request = { cwd: join(rootDir, 'src'), path }
+        const first = await callWorkspaceHandler(rpc, RPC_METHODS.WorkspacePreviewFile, request)
+        const second = await callWorkspaceHandler(rpc, RPC_METHODS.WorkspacePreviewFile, { ...request, page: 1 })
+
+        expect(first).toMatchObject({
+            success: true,
+            size: Buffer.byteLength(text),
+            pagination: { page: 0, pageCount: Math.ceil(Buffer.byteLength(text) / FILE_PREVIEW_PAGE_BYTES) }
+        })
+        expect(Buffer.from(first.content as string, 'base64').toString()).toBe(prefix + '桥')
+        expect(second).toMatchObject({ success: true, pagination: { page: 1 } })
+        expect(Buffer.from(second.content as string, 'base64').toString()).toBe('\n' + 'b'.repeat(FILE_PREVIEW_PAGE_BYTES - 3))
+        expect(await callWorkspaceHandler(rpc, RPC_METHODS.WorkspaceReadFile, request)).toMatchObject({ success: false })
+    })
+
+    it('limits file previews to the session when no runner roots are configured', async () => {
+        rpc = new RpcHandlerManager({ scopePrefix: 'machine-test' })
+        registerWorkspaceFileHandlers(rpc, new MachinePathPolicy())
+        const cwd = join(rootDir, 'src')
+        expect(await callWorkspaceHandler(rpc, RPC_METHODS.WorkspacePreviewFile, { cwd, path: join(cwd, 'index.ts') }))
+            .toMatchObject({ success: true, content: Buffer.from('export const answer = 42\n').toString('base64') })
+        expect(await callWorkspaceHandler(rpc, RPC_METHODS.WorkspacePreviewFile, { cwd, path: join(rootDir, '.env.example') }))
+            .toMatchObject({ success: false, error: 'Path is outside workspace roots' })
+    })
+
+    it.skipIf(process.platform === 'win32')('rejects a preview that resolves outside configured roots through a symlink', async () => {
+        const outside = await mkdtemp(join(tmpdir(), 'hapi-file-preview-outside-'))
+        try {
+            const target = join(outside, 'outside.log')
+            await writeFile(target, 'outside root')
+            const path = join(rootDir, 'src', 'link.log')
+            await symlink(target, path)
+            expect(await callWorkspaceHandler(rpc, RPC_METHODS.WorkspacePreviewFile, { cwd: join(rootDir, 'src'), path }))
+                .toMatchObject({ success: false, error: 'Path is outside workspace roots' })
+        } finally {
+            await rm(outside, { recursive: true, force: true })
+        }
+    })
+
     it('passes workspace paths to the runner policy without trimming them', async () => {
         const checkedPaths: string[] = []
         const pathPolicy: WorkspaceFilePathPolicy = {
@@ -176,6 +220,7 @@ describe('workspace file RPC handlers', () => {
                 return rootDir
             },
             isWithinSpawnRoots: () => true,
+            hasWorkspaceRoots: () => true,
         }
         rpc = new RpcHandlerManager({ scopePrefix: 'machine-test' })
         registerWorkspaceFileHandlers(rpc, pathPolicy)

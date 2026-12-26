@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
-import { useParams, useSearch } from '@tanstack/react-router'
-import type { GitCommandResponse } from '@/types/api'
+import { useNavigate, useParams, useSearch } from '@tanstack/react-router'
+import type { GitCommandResponse, WorkspaceFilePreviewResponse } from '@/types/api'
 import { FileIcon } from '@/components/FileIcon'
 import { CopyIcon, CheckIcon, WrapIcon } from '@/components/icons'
 import { useAppContext } from '@/lib/app-context'
@@ -32,8 +32,9 @@ import { useSession } from '@/hooks/queries/useSession'
 const MAX_COPYABLE_FILE_BYTES = 1_000_000
 const FILE_SCROLL_KEY_PREFIX = 'hapi-file-scroll-'
 
-function getFileScrollStorageKey(sessionId: string, filePath: string, staged: boolean | undefined): string {
-    return `${FILE_SCROLL_KEY_PREFIX}${sessionId}:${encodeURIComponent(filePath)}:${staged === true ? 'staged' : 'unstaged'}`
+function getFileScrollStorageKey(sessionId: string, filePath: string, staged: boolean | undefined, page?: number): string {
+    const mode = page !== undefined ? `preview:${page}` : staged === true ? 'staged' : 'unstaged'
+    return `${FILE_SCROLL_KEY_PREFIX}${sessionId}:${encodeURIComponent(filePath)}:${mode}`
 }
 
 function decodePath(value: string): string {
@@ -223,9 +224,12 @@ export default function FilePage() {
     const goBack = useAppGoBack()
     const { sessionId } = useParams({ from: '/sessions/$sessionId/file' })
     const search = useSearch({ from: '/sessions/$sessionId/file' })
+    const navigate = useNavigate()
     const { session } = useSession(api, sessionId)
     const encodedPath = typeof search.path === 'string' ? search.path : ''
     const staged = search.staged
+    const runnerPreview = search.runnerPreview === true
+    const page = search.page ?? 0
     const markdownLinkSearch = useMemo(
         () => ({ origin: search.origin, tab: search.tab, query: search.query }),
         [search.origin, search.tab, search.query]
@@ -233,10 +237,6 @@ export default function FilePage() {
 
     const filePath = useMemo(() => decodePath(encodedPath), [encodedPath])
     const fileName = filePath.split('/').pop() || filePath || t('file.page.fallbackName')
-    const imageMimeType = useMemo(() => resolveImageMimeType(filePath), [filePath])
-    const markdownFile = useMemo(() => isMarkdownFile(filePath), [filePath])
-    const htmlFile = useMemo(() => isHtmlFile(filePath), [filePath])
-    const previewableFile = markdownFile || htmlFile
 
     const diffQuery = useQuery({
         queryKey: queryKeys.gitFileDiff(sessionId, filePath, staged),
@@ -246,15 +246,16 @@ export default function FilePage() {
             }
             return await api.getGitDiffFile(sessionId, filePath, staged)
         },
-        enabled: Boolean(api && sessionId && filePath)
+        enabled: !runnerPreview && Boolean(api && sessionId && filePath)
     })
 
     const fileQuery = useQuery({
-        queryKey: queryKeys.sessionFile(sessionId, filePath),
-        queryFn: async () => {
+        queryKey: runnerPreview ? queryKeys.workspaceFilePreview(sessionId, filePath, page) : queryKeys.sessionFile(sessionId, filePath),
+        queryFn: async (): Promise<WorkspaceFilePreviewResponse> => {
             if (!api || !sessionId || !filePath) {
                 throw new Error('Missing session or path')
             }
+            if (runnerPreview) return await api.previewWorkspaceFile(sessionId, filePath, page)
             return await api.readSessionFile(sessionId, filePath)
         },
         enabled: Boolean(api && sessionId && filePath)
@@ -266,6 +267,11 @@ export default function FilePage() {
     const diffFailed = diffQuery.data?.success === false
 
     const fileContentResult = fileQuery.data
+    const pagination = fileContentResult?.pagination
+    const imageMimeType = pagination ? null : resolveImageMimeType(filePath)
+    const markdownFile = !pagination && isMarkdownFile(filePath)
+    const htmlFile = !pagination && isHtmlFile(filePath)
+    const previewableFile = markdownFile || htmlFile
     const decodedContentResult = fileContentResult?.success && fileContentResult.content
         ? decodeBase64(fileContentResult.content)
         : { text: '', ok: true }
@@ -293,15 +299,16 @@ export default function FilePage() {
         && decodedContent.length > 0
         && contentSizeBytes <= MAX_COPYABLE_FILE_BYTES
 
-    const canDownload = fileContentResult?.success === true && Boolean(fileContentResult.content)
+    const canDownload = !pagination && fileContentResult?.success === true && Boolean(fileContentResult.content)
 
-    const [displayMode, setDisplayMode] = useState<'diff' | 'file'>('diff')
+    const [selectedDisplayMode, setDisplayMode] = useState<'diff' | 'file'>('diff')
+    const displayMode = runnerPreview ? 'file' : selectedDisplayMode
     const { codeWrap, setCodeWrap } = useCodeWrap()
     const fileScrollRef = useRef<HTMLDivElement>(null)
     const restoredScrollKeyRef = useRef<string | null>(null)
     const fileScrollKey = useMemo(
-        () => getFileScrollStorageKey(sessionId, filePath, staged),
-        [filePath, sessionId, staged]
+        () => getFileScrollStorageKey(sessionId, filePath, staged, runnerPreview ? page : undefined),
+        [filePath, sessionId, staged, runnerPreview, page]
     )
 
     const restoreFileScroll = useCallback((element: HTMLDivElement | null = fileScrollRef.current) => {
@@ -391,13 +398,16 @@ export default function FilePage() {
     }, [diffSuccess, diffFailed, diffContent, imageMimeType])
 
     const loading = diffQuery.isLoading || fileQuery.isLoading
-    const fileError = fileContentResult && !fileContentResult.success
-        ? (fileContentResult.error ?? 'Failed to read file')
-        : null
+    const fileError = fileQuery.error?.message
+        ?? (fileContentResult && !fileContentResult.success ? fileContentResult.error ?? 'Failed to read file' : null)
     const missingPath = !filePath
     const diffErrorMessage = diffError ? formatDiffError(diffError, t) : null
     const fileErrorMessage = fileError ? formatReadFileError(fileError, t) : null
     const fileMetadata = formatFileMetadata(fileContentResult?.size, fileContentResult?.modified, locale)
+
+    const goToPage = (page: number) => {
+        void navigate({ to: '/sessions/$sessionId/file', params: { sessionId }, search: { ...search, page }, replace: true })
+    }
 
     return (
         <div className="flex h-full min-h-0 flex-col">
@@ -486,6 +496,25 @@ export default function FilePage() {
                 </div>
             ) : null}
 
+            {pagination ? (
+                <div className="mx-auto flex w-full max-w-content flex-wrap items-center gap-2 border-b border-[var(--app-border)] px-3 py-2 text-xs">
+                    <span className="mr-auto" aria-live="polite">
+                        {t('file.page.pagination', { page: pagination.page + 1, total: pagination.pageCount })}
+                    </span>
+                    <button type="button" className="rounded px-2 py-1 enabled:hover:bg-[var(--app-subtle-bg)] disabled:opacity-40"
+                        disabled={pagination.page === 0} onClick={() => goToPage(pagination.page - 1)}>
+                        {t('file.page.previousPage')}
+                    </button>
+                    <button type="button" className="rounded px-2 py-1 enabled:hover:bg-[var(--app-subtle-bg)] disabled:opacity-40"
+                        disabled={pagination.page === pagination.pageCount - 1} onClick={() => goToPage(pagination.page + 1)}>
+                        {t('file.page.nextPage')}
+                    </button>
+                    <button type="button" className="rounded px-2 py-1 enabled:hover:bg-[var(--app-subtle-bg)] disabled:opacity-40"
+                        disabled={pagination.page === pagination.pageCount - 1} onClick={() => goToPage(pagination.pageCount - 1)}>
+                        {t('file.page.lastPage')}
+                    </button>
+                </div>
+            ) : null}
             <div ref={fileScrollRef} data-hapi-file-scroll="true" className="app-scroll-y file-preview-scroll-y flex-1 min-h-0">
                 <div className="file-preview-scroll-content mx-auto w-full max-w-content p-4">
                     {diffErrorMessage ? (

@@ -91,6 +91,10 @@ export async function notifyRunnerSessionStarted(
   });
 }
 
+export async function notifyRunnerSessionOwned(sessionId: string, metadata: Metadata): Promise<void> {
+  await runnerPost('/session-owned', { sessionId, metadata });
+}
+
 export async function listRunnerSessions(): Promise<any[]> {
   const result = await runnerPost('/list');
   return result.children || [];

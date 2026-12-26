@@ -6,6 +6,20 @@ export { SessionEndReasonSchema, type SessionEndReason } from './schemas'
 
 export type SocketErrorReason = 'namespace-missing' | 'access-denied' | 'not-found'
 
+export const CODEX_HISTORY_LOOKUP_LIMIT = 2048
+export const CODEX_HISTORY_APPEND_LIMIT = 64
+
+export const CodexHistoryMessageSchema = z.object({
+    localId: z.string().min(1),
+    message: z.object({
+        role: z.enum(['user', 'agent']),
+        content: z.unknown(),
+        meta: z.object({ sentFrom: z.literal('cli') })
+    })
+})
+export type CodexHistoryMessage = z.infer<typeof CodexHistoryMessageSchema>
+export type CodexHistoryLookupAck = { ok: true; committedIds: string[] } | { ok: false }
+
 export const TerminalOpenPayloadSchema = z.object({
     sessionId: z.string().min(1),
     terminalId: z.string().min(1),
@@ -258,6 +272,8 @@ export interface ClientToServerEvents {
     // only honored by the hub for agent messages (no localId) — see
     // messages.ts addMessage. Absent -> hub falls back to Date.now().
     message: (data: { sid: string; message: unknown; localId?: string; createdAt?: number }) => void
+    'codex-history:lookup': (data: { sid: string; localIds: string[] }, cb: (response: CodexHistoryLookupAck) => void) => void
+    'codex-history:append': (data: { sid: string; messages: CodexHistoryMessage[] }, cb: (response: { ok: boolean }) => void) => void
     'session-alive': (data: {
         sid: string
         time: number

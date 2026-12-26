@@ -33,7 +33,7 @@ function createArchivedWorkspaceEngine(): { engine: SyncEngine; sessionId: strin
             host: 'runner-host',
             platform: 'win32',
             happyCliVersion: 'test',
-            capabilities: [MACHINE_CAPABILITIES.WorkspaceFileAccess]
+            capabilities: [MACHINE_CAPABILITIES.WorkspaceFileAccess, MACHINE_CAPABILITIES.WorkspaceFilePreview]
         },
         { status: 'running' },
         'default'
@@ -49,6 +49,22 @@ function missingTarget(method: string): RpcTargetMissingError {
 }
 
 describe('SyncEngine archived workspace fallback', () => {
+    it('passes preview requests to the session machine using the stored workspace', async () => {
+        const { engine, sessionId, gateway } = createArchivedWorkspaceEngine()
+        try {
+            const preview = spyOn(gateway, 'previewWorkspaceFile').mockResolvedValue({ success: true, content: 'YQ==' })
+            await expect(engine.previewWorkspaceFile(sessionId, '/workspace/results/evaluation-service.log', 7))
+                .resolves.toEqual({ success: true, content: 'YQ==' })
+            expect(preview).toHaveBeenCalledWith('machine-1', {
+                cwd: '/workspace/project',
+                path: '/workspace/results/evaluation-service.log',
+                page: 7
+            })
+        } finally {
+            engine.stop()
+        }
+    })
+
     it('keeps the session-scoped RPC as the primary path', async () => {
         const { engine, sessionId, gateway } = createArchivedWorkspaceEngine()
         const sessionRead = spyOn(gateway, 'readSessionFile').mockResolvedValue({ success: true, content: 'YQ==' })

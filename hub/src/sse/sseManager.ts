@@ -228,40 +228,35 @@ export class SSEManager {
         return this.connections.has(id)
     }
 
-    async sendToast(namespace: string, event: Extract<SyncEvent, { type: 'toast' }>): Promise<number> {
+    async sendToast(
+        namespace: string,
+        event: Extract<SyncEvent, { type: 'toast' }>,
+        options: { includeHidden?: boolean } = {}
+    ): Promise<number> {
         let serialized: string | undefined
-        const deliveries: Array<Promise<{ id: string; ok: boolean }>> = []
+        const visibleDeliveries: Promise<boolean>[] = []
         for (const connection of this.connections.values()) {
             if (connection.namespace !== namespace) {
                 continue
             }
-            if (!this.visibilityTracker.isVisibleConnection(connection.id)) {
+            const visible = this.visibilityTracker.isVisibleConnection(connection.id)
+            if (!visible && !(options.includeHidden && connection.all)) {
                 continue
             }
 
             serialized ??= JSON.stringify(event)
-            deliveries.push(
-                Promise.resolve(connection.send(event, undefined, serialized))
-                    .then(() => ({ id: connection.id, ok: true }))
-                    .catch(() => ({ id: connection.id, ok: false }))
-            )
+            const delivery = Promise.resolve()
+                .then(() => connection.send(event, undefined, serialized))
+                .then(() => true)
+                .catch(() => {
+                    this.unsubscribe(connection.id)
+                    return false
+                })
+            // Hidden streams are for local fallback. They never delay or suppress Push.
+            if (visible) visibleDeliveries.push(delivery)
         }
-
-        if (deliveries.length === 0) {
-            return 0
-        }
-
-        const results = await Promise.all(deliveries)
-        let successCount = 0
-        for (const result of results) {
-            if (result.ok) {
-                successCount += 1
-                continue
-            }
-            this.unsubscribe(result.id)
-        }
-
-        return successCount
+        const results = await Promise.all(visibleDeliveries)
+        return results.filter(Boolean).length
     }
 
     broadcast(event: SyncEvent): void {

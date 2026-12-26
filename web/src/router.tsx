@@ -474,6 +474,8 @@ function SessionPage() {
         loadNewer: loadNewerMessages,
         cancelLoadMore: cancelLoadMoreMessages,
         refetch: refetchMessages,
+        loadStatus: messagesLoadStatus,
+        retryLoad: retryLoadMessages,
         loadMessageContext: loadMessageContextForSession,
         viewMode: messagesViewMode,
         messagesVersion,
@@ -981,6 +983,8 @@ function SessionPage() {
             reopenHint={cursorReopenUnverifiedHint}
             messages={messages}
             messagesWarning={messagesWarning}
+            messagesLoadStatus={messagesLoadStatus}
+            onRetryLoad={retryLoadMessages}
             hasMoreMessages={messagesHasMore}
             hasMoreNewerMessages={messagesHasMoreNewer}
             isSyncingTail={messagesSyncingTail}
@@ -1401,6 +1405,8 @@ type SessionFileSearch = {
     tab?: 'changes' | 'directories'
     query?: string
     origin?: 'chat'
+    runnerPreview?: true
+    page?: number
 }
 
 const sessionFileRoute = createRoute({
@@ -1437,6 +1443,11 @@ const sessionFileRoute = createRoute({
         }
         if (origin !== undefined) {
             result.origin = origin
+        }
+        if (search.runnerPreview === true || search.runnerPreview === 'true') {
+            result.runnerPreview = true
+            const page = typeof search.page === 'string' || typeof search.page === 'number' ? Number(search.page) : 0
+            if (Number.isSafeInteger(page) && page > 0) result.page = page
         }
         return result
     },

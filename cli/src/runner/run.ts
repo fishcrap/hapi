@@ -479,7 +479,7 @@ export async function startRunner(options: { workspaceRoots?: string[] } = {}): 
       : [session]);
 
     // Handle webhook from HAPI session reporting itself
-    const onHappySessionWebhook = (sessionId: string, sessionMetadata: Metadata) => {
+    const onHappySessionWebhook = (sessionId: string, sessionMetadata: Metadata, ready = true) => {
       logger.debugLargeJson(`[RUNNER RUN] Session reported`, sessionMetadata);
 
       const pid = sessionMetadata.hostPid;
@@ -499,6 +499,30 @@ export async function startRunner(options: { workspaceRoots?: string[] } = {}): 
 
       // Check if we already have this PID (runner-spawned)
       const existingSession = pidToTrackedSession.get(pid);
+
+      if (!ready) {
+        if (!existingSession || existingSession.startedBy !== 'runner' || existingSession.happySessionId ||
+            sessionMetadata.startedBy !== 'runner' || !sessionMetadata.capabilities?.concurrentClients ||
+            (existingSession.requestedHappySessionId && existingSession.requestedHappySessionId !== sessionId)) return;
+        const processStartMarker = getProcessStartMarker(pid);
+        const persisted = persistedResumeProcesses.get(pid);
+        if (!processStartMarker || sessionMetadata.hostStartMarker !== processStartMarker ||
+            (persisted && persisted.processStartMarker !== processStartMarker)) return;
+
+        // Record the child for StopSession and exit attribution. The startup
+        // awaiter and the durable confirmation remain pending until ready.
+        existingSession.requestedHappySessionId = sessionId;
+        existingSession.sharedSessions ??= {};
+        existingSession.sharedSessions[sessionId] = sessionMetadata;
+        pidToRequestedSessionId.set(pid, sessionId);
+        invalidateVerifiedExit(sessionId);
+        if (!persisted) {
+          persistedResumeProcesses.set(pid, { requestedSessionId: sessionId, pid, processStartMarker,
+            bootId: getSystemBootId() ?? undefined, flavor: sessionMetadata.flavor ?? undefined });
+          persistResumeProcesses();
+        }
+        return;
+      }
 
       if (existingSession && sessionMetadata.capabilities?.concurrentClients) {
         existingSession.sharedSessions ??= {};

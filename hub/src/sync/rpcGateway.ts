@@ -28,6 +28,7 @@ import type {
     AgyModelsResponse,
     ClaudeModelsResponse,
     AgentAvailabilityResponse,
+    AgentQuotasRequest,
     AgentQuotasResponse,
     CodexModelSummary,
     CodexModelsResponse,
@@ -65,6 +66,8 @@ import type {
     UploadChunkResponse,
     UploadFileResponse,
     WorkspaceReadFileRequest,
+    WorkspaceFilePreviewRequest,
+    WorkspaceFilePreviewResponse,
     WorkspaceListDirectoryRequest,
     WorkspaceStatFilesRequest,
     WorkspaceGitStatusRequest,
@@ -239,11 +242,10 @@ export class RpcGateway {
             method = getSessionStopPreparationMethod(options.expectedMachineId, options.expectedPid)
         }
         const result = await this.sessionRpc(sessionId, method, options)
-        if (result && typeof result === 'object' && ('error' in result || ('success' in result && result.success === false))) {
-            throw new Error(typeof (result as { error?: unknown }).error === 'string'
-                ? (result as { error: string }).error : 'Session shutdown was not confirmed')
+        if (!result || typeof result !== 'object' || 'error' in result || !('success' in result) || result.success !== true) {
+            const detail = result && typeof result === 'object' && 'error' in result ? result.error : undefined
+            throw new Error(typeof detail === 'string' ? detail : 'Session shutdown was not confirmed')
         }
-        if (!result || typeof result !== 'object') return {}
         const pid = (result as { pid?: unknown }).pid
         const processStartMarker = (result as { processStartMarker?: unknown }).processStartMarker
         const preparationLease = (result as { preparationLease?: SessionStopPreparationLease }).preparationLease
@@ -470,8 +472,11 @@ export class RpcGateway {
         return UsageQueryResultSchema.parse(result)
     }
 
-    async getAgentQuotas(machineId: string, options?: { refresh?: boolean }): Promise<AgentQuotasResponse> {
-        const params = options?.refresh ? { refresh: true } : {}
+    async getAgentQuotas(machineId: string, options?: AgentQuotasRequest): Promise<AgentQuotasResponse> {
+        const params = {
+            ...(options?.refresh && { refresh: true }),
+            ...(options?.agent && { agent: options.agent })
+        }
         const result = await this.machineRpc(machineId, RPC_METHODS.AgentQuotas, params, 20_000)
         return AgentQuotasResponseSchema.parse(result)
     }
@@ -582,6 +587,10 @@ export class RpcGateway {
 
     async readWorkspaceFile(machineId: string, request: WorkspaceReadFileRequest): Promise<RpcReadFileResponse> {
         return await this.machineRpc(machineId, RPC_METHODS.WorkspaceReadFile, request) as RpcReadFileResponse
+    }
+
+    async previewWorkspaceFile(machineId: string, request: WorkspaceFilePreviewRequest): Promise<WorkspaceFilePreviewResponse> {
+        return await this.machineRpc(machineId, RPC_METHODS.WorkspacePreviewFile, request) as WorkspaceFilePreviewResponse
     }
 
     async listWorkspaceDirectory(machineId: string, request: WorkspaceListDirectoryRequest): Promise<RpcListDirectoryResponse> {

@@ -73,10 +73,11 @@ afterEach(async () => {
 
 async function fixture(opts?: { hubArchived?: boolean; end?: RootHost['end']; create?: RootHost['create'];
     attached?: boolean; beforeSubscribe?: RootHost['beforeSubscribe']; validateHistory?: RootHost['validateHistory']; initialState?: AgentState;
-    resumeSettings?: Record<string, unknown>; metadata?: Partial<Metadata>; turns?: NativeTurn[]; metadataFlushed?: boolean }) {
+    resumeSettings?: Record<string, unknown>; metadata?: Partial<Metadata>; turns?: NativeTurn[]; metadataFlushed?: boolean;
+    nativeTitle?: string; hapiTitle?: string; configureNative?(client: CodexAppServerClient): void }) {
     const directory = await mkdtemp(join(tmpdir(), 'hapi-shared-root-'));
     let state: AgentState = opts?.initialState ?? { steeringActive: true };
-    let metadata: Metadata = { path: directory, host: 'test', flavor: 'codex', ...opts?.metadata };
+    let metadata: Metadata = { path: directory, host: 'test', flavor: 'codex', name: opts?.hapiTitle, ...opts?.metadata };
     if (opts?.attached) metadata.codexRuntime = { kind: 'attached', bindingId: '11111111-1111-4111-8111-111111111111', state: 'attached' };
     let reconnect: (() => void) | null = null;
     let userMessage: Parameters<ApiSessionClient['onUserMessage']>[0] | undefined;
@@ -93,7 +94,7 @@ async function fixture(opts?: { hubArchived?: boolean; end?: RootHost['end']; cr
         sessionId: 'sid', getMetadata: () => metadata,
         hubArchived: opts?.hubArchived ?? false,
         updateMetadata: (fn: (value: Metadata) => Metadata) => { metadata = fn(metadata); },
-        updateAgentState: updateState, keepAlive() {},
+        updateAgentState: updateState, keepAlive: vi.fn(),
         onUserMessage: (callback: Parameters<ApiSessionClient['onUserMessage']>[0]) => { userMessage = callback; },
         onCancelQueuedMessage() {},
         onRetryQueuedMessage: (callback: Parameters<ApiSessionClient['onRetryQueuedMessage']>[0]) => { retryMessage = callback; },
@@ -103,6 +104,9 @@ async function fixture(opts?: { hubArchived?: boolean; end?: RootHost['end']; cr
         },
         rpcHandlerManager: { registerHandler: (name: string, handler: (raw: unknown) => Promise<unknown>) => rpc.set(name, handler) },
         sendSessionEvent: events, sendAgentMessage: send, emitSessionReady: sessionReady,
+        async replayCodexHistory(rows: Parameters<ApiSessionClient['replayCodexHistory']>[0]) {
+            for (const row of rows) if (row.role === 'agent') send(row.body, row.localId);
+        },
         sendUserMessage() {}, emitMessagesConsumed: consumed, emitSteerIndeterminate: uncertain, syncNativeQueuedMessage() {},
         sendSessionDeath() {}, async flush() {}, async flushMetadata() { return opts?.metadataFlushed ?? true; }, close() {}
     } as unknown as ApiSessionClient;
@@ -115,9 +119,10 @@ async function fixture(opts?: { hubArchived?: boolean; end?: RootHost['end']; cr
         end
     } satisfies RootHost);
     cleanups.push(async () => { await root.close(false); await rm(directory, { recursive: true, force: true }); });
+    opts?.configureNative?.(root.client);
     await root.prepare();
     if (opts?.turns) (root.client as unknown as { thread: { turns: NativeTurn[] } }).thread.turns = opts.turns;
-    await root.bind('thread', { model: 'mock', thread: { turns: [] }, ...opts?.resumeSettings }, opts?.attached ?? false);
+    await root.bind('thread', { model: 'mock', thread: { turns: [], name: opts?.nativeTitle }, ...opts?.resumeSettings }, opts?.attached ?? false);
     const native = root.client as unknown as {
         initialized: boolean;
         thread: { id: string; turns: NativeTurn[] };
@@ -286,6 +291,18 @@ describe('shared Codex skills', () => {
     });
 });
 
+describe('shared session titles', () => {
+    it('imports the native thread title when the HAPI session has no name', async () => {
+        const f = await fixture({ nativeTitle: 'Existing Codex title' });
+        expect(f.metadata().name).toBe('Existing Codex title');
+    });
+
+    it('preserves an existing HAPI session name during binding', async () => {
+        const f = await fixture({ nativeTitle: 'Existing Codex title', hapiTitle: 'HAPI title' });
+        expect(f.metadata().name).toBe('HAPI title');
+    });
+});
+
 describe('shared root startup collaboration mode', () => {
     it.each(['default', 'plan'] as const)('keeps the reported %s mode without sending another update', async mode => {
         const f = await fixture({ resumeSettings: { collaborationMode: { mode } } });
@@ -369,6 +386,7 @@ describe('externally attached root', () => {
 describe('native readiness after Hub reconnect', () => {
     it('replays readiness only after an activated root revalidates native history', async () => {
         const f = await fixture()
+        expect(f.session.keepAlive).toHaveBeenCalled()
         f.reconnect()
         await vi.waitFor(() => expect(f.state().steeringActive).toBe(false))
         expect(f.sessionReady).not.toHaveBeenCalled()
@@ -392,6 +410,47 @@ describe('native readiness after Hub reconnect', () => {
 describe('async question delivery', () => {
     const item = { type: 'agentMessage', id: 'async_call', delivery: 'async', text: 'Which client?',
         questions: [{ title: 'Which client?', options: ['Web', 'Terminal'] }] };
+
+    it('restores active child questions before ready and backfills completed child history afterward', async () => {
+        let finish!: (thread: unknown) => void;
+        const slowHistory = new Promise(resolve => { finish = resolve; });
+        const readCompletedChild = vi.fn(() => slowHistory);
+        const subscribeChild = vi.fn();
+        try {
+            const f = await fixture({ configureNative(client) {
+                const request = client.request.bind(client);
+                vi.spyOn(client, 'request').mockImplementation(async (method, raw) => {
+                    const params = raw as Record<string, unknown>;
+                    if (method === 'thread/list') return { data: [
+                        { id: 'active-child', parentThreadId: 'thread', status: { type: 'active' } },
+                        { id: 'finished-child', parentThreadId: 'thread', status: { type: 'idle' } }
+                    ] };
+                    if (method === 'thread/loaded/list') return { data: ['active-child', 'finished-child'] };
+                    if (method === 'thread/resume') subscribeChild(params.threadId);
+                    if (method === 'thread/read' && params.threadId === 'active-child') {
+                        return { thread: { id: 'active-child', turns: [{ id: 'in-progress', status: 'inProgress', items: [item] }] } };
+                    }
+                    if (method === 'thread/read' && params.threadId === 'finished-child') return readCompletedChild();
+                    return request(method, raw);
+                });
+            } });
+            const question = asyncQuestionsForItem('active-child', item)[0]!;
+            expect(subscribeChild.mock.calls).toEqual([['active-child'], ['finished-child']]);
+            expect(f.state().requests?.[question.id]?.tool).toBe('request_user_input');
+            expect(readCompletedChild).not.toHaveBeenCalled();
+            await f.root.activate();
+            expect(f.sessionReady).toHaveBeenCalledOnce();
+            await vi.waitFor(() => expect(readCompletedChild).toHaveBeenCalledOnce());
+            finish({ thread: { id: 'finished-child', turns: [{ id: 'done', status: 'completed', items: [
+                { type: 'agentMessage', id: 'reply', text: 'Deferred history' }
+            ] }] } });
+            await vi.waitFor(() => expect(f.send).toHaveBeenCalledWith(expect.objectContaining({
+                type: 'agent-run-trace', agentId: 'finished-child', message: expect.objectContaining({ message: 'Deferred history' })
+            }), expect.any(String)));
+        } finally {
+            finish({ thread: { id: 'finished-child', turns: [] } });
+        }
+    });
 
     it.each([false, true])('routes question answers through native user input (active: %s)', async active => {
         const f = await fixture(); await f.root.activate();
@@ -513,9 +572,9 @@ describe('history stored by the pre-shared launcher (#2086)', () => {
             // A reply the Hub missed while disconnected must still be recoverable.
             readable = true;
             for (const id of Object.keys(children)) children[id].push(turn(`${id}-new`));
-            await (f.root as unknown as { refreshChildren(subscribe: boolean): Promise<void> }).refreshChildren(false);
-            expect(replayed(f).filter(body => body.type === 'message').map(body => body.message).sort())
-                .toEqual(['broken-new', 'broken-old', 'child-new', 'flaky-new']);
+            await f.root.activate();
+            await vi.waitFor(() => expect(replayed(f).filter(body => body.type === 'message').map(body => body.message).sort())
+                .toEqual(['broken-new', 'broken-old', 'child-new', 'flaky-new']));
         } finally { request.mockRestore(); }
     });
 

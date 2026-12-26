@@ -23,6 +23,34 @@ has since changed. A compatible runner is required when one is already running.
 Update CLI, Runner and Hub together: the Hub must preserve shared pending input
 on execution exit rather than applying the legacy session-end queue sweep.
 
+## Network proxy
+
+HAPI inherits the environment's proxy settings by default. To opt in to a local
+HTTP proxy for Codex and Antigravity on this machine, add `agentProxyPort` to
+`~/.hapi/settings.json` (or `$HAPI_HOME/settings.json`):
+
+```json
+{
+  "agentProxyPort": 7897
+}
+```
+
+Keep the other entries in the file. Remove `agentProxyPort` or set it to `null`
+to disable the local proxy setting. HAPI applies the port to new agent
+processes, including sessions started by the Runner. Connections to loopback
+addresses still go directly.
+
+To override the setting for one Codex execution:
+
+```bash
+hapi codex --proxy-port 7897
+hapi codex --no-proxy
+```
+
+`HAPI_CODEX_PROXY_PORT=8080` or `HAPI_CODEX_PROXY_PORT=off` overrides the
+file for Codex. CLI flags take precedence over the environment override. A
+running execution keeps the proxy selected when its app-server started.
+
 ## Experimental external desktop bridge (macOS)
 
 An **owned** execution (`hapi codex`) and a bridge to a desktop app-server can

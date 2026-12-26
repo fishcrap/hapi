@@ -493,7 +493,8 @@ export function HappyToolMessage(props: ToolCallMessagePartProps) {
 
     if (isToolGroupBlock(artifact)) {
         return (
-            <div data-hapi-share-exclude="true" className="py-1 min-w-0 max-w-full overflow-x-hidden">
+            <div data-hapi-share-exclude="true" className="py-1 min-w-0 max-w-full overflow-x-hidden"
+                data-history-group={JSON.stringify(artifact.tools.map(item => item.id))}>
                 <ToolGroupCard
                     block={artifact}
                     metadata={ctx.metadata}
@@ -561,7 +562,7 @@ export function HappyToolMessage(props: ToolCallMessagePartProps) {
     const taskChildren = isTask ? splitTaskChildren(block) : null
 
     return (
-        <div data-hapi-share-exclude="true" className="py-1 min-w-0 max-w-full overflow-x-hidden">
+        <div data-hapi-share-exclude="true" data-history-tool={block.id} className="py-1 min-w-0 max-w-full overflow-x-hidden">
             <ToolCard
                 api={ctx.api}
                 sessionId={ctx.sessionId}

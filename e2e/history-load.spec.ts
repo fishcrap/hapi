@@ -21,10 +21,9 @@ test('cached re-entry keeps the cache visible while refreshing a small latest ta
 
     await page.evaluate(() => window.__probe.releaseLatest())
     await expect(page.getByText('Fixture message 1200', { exact: true })).toBeVisible()
-    await expect(page.getByText('Fixture message 1001', { exact: true })).toHaveCount(0)
+    await expect(page.getByText('Fixture message 1001', { exact: true })).toBeVisible()
 
-    // The small latest page still exposes its normal older cursor; scrolling
-    // to the top must load one full history page through the existing path.
+    // Load from the oldest cached row instead of re-downloading it.
     await viewport.dispatchEvent('pointerdown', { button: 0, pointerType: 'mouse' })
     await page.evaluate(() => {
         const element = document.querySelector('.app-scroll-y') as HTMLElement
@@ -36,7 +35,42 @@ test('cached re-entry keeps the cache visible while refreshing a small latest ta
         beforeRequests: window.__probe.requests.filter((request) => request.direction === 'before').length,
         beforeLimit: window.__probe.requests.find((request) => request.direction === 'before')?.limit ?? null
     }))).toEqual({ beforeRequests: 1, beforeLimit: 200 })
-    await expect(page.getByText('Fixture message 1001', { exact: true })).toBeVisible()
+    await expect(page.getByText('Fixture message 801', { exact: true })).toBeVisible()
+    expect(await page.evaluate(() => window.__probe.requests.find(r => r.direction === 'before')?.beforeSeq)).toBe(1001)
+})
+
+test('unchanged tagged cache reopens at the tail and only prefetches when browsing history', async ({ page }) => {
+    await page.goto('/e2e-fixtures/history-load-fixture.html?cachedReentry=1&versioned=1')
+    const viewport = page.locator('.app-scroll-y')
+    await expect(page.getByText('Fixture message 1200', { exact: true })).toBeInViewport()
+    await expect.poll(() => page.evaluate(() => window.__probe.requests.map(r => r.direction))).toEqual(['after'])
+    await page.waitForTimeout(2200)
+    expect(await page.evaluate(() => window.__probe.windowState().messageCount)).toBe(200)
+    expect(await page.evaluate(() => window.__probe.requests.map(r => r.direction))).toEqual(['after'])
+    await viewport.dispatchEvent('pointerdown', { button: 0, pointerType: 'mouse' })
+    await viewport.evaluate(el => {
+        el.scrollTop = el.scrollHeight / 2
+        el.dispatchEvent(new Event('scroll'))
+    })
+    await viewport.dispatchEvent('pointerup', { button: 0, pointerType: 'mouse' })
+    await expect.poll(() => page.evaluate(() => window.__probe.requests.map(r => r.direction))).toEqual(['after', 'before'])
+    expect(await page.evaluate(() => window.__probe.windowState().messageCount)).toBe(200)
+    await page.evaluate(() => window.__probe.loadMore())
+    await expect.poll(() => page.evaluate(() => window.__probe.windowState().oldestSeq)).toBe(801)
+    expect(await page.evaluate(() => window.__probe.requests.filter(r => r.beforeSeq === 1001).length)).toBe(1)
+})
+
+test('cached re-entry displays 28 new messages without downloading a full latest page', async ({ page }) => {
+    await page.goto('/e2e-fixtures/history-load-fixture.html?cachedReentry=1&versioned=1&changedTail=1&holdLatest=1')
+    await expect(page.getByText('Fixture message 1172', { exact: true })).toBeInViewport()
+    await expect(page.getByTestId('tail-sync-status')).toBeVisible()
+    await page.evaluate(() => window.__probe.releaseLatest())
+    await expect(page.getByTestId('tail-sync-status')).toHaveCount(0)
+    await expect(page.getByText('Fixture message 1200', { exact: true })).toBeInViewport()
+    expect(await page.evaluate(() => window.__probe.windowState())).toMatchObject({
+        messageCount: 228, oldestSeq: 973, newestSeq: 1200
+    })
+    expect(await page.evaluate(() => window.__probe.requests.map(r => r.direction))).toEqual(['after'])
 })
 
 test('cached re-entry resumes an upward history gesture after latest refresh completes', async ({ page }) => {
@@ -762,12 +796,11 @@ test('switching sessions keeps the viewport pinned to the latest tail across col
     await assertPinnedAcrossSettling('Overflow-margin message 220')
     expect(await countRequests('session-overflow-margin', 'before')).toBe(0)
 
-    // 4. Cached re-entry of session-short-tail: server latest refresh (20 rows)
-    // replaces the cached window, triggers 1 coverage load, and stays at bottom.
+    // 4. The cached coverage survives re-entry without a second history pull.
     await page.getByTestId('switch-short-tail').click()
     await expect.poll(() => countRequests('session-short-tail', 'latest')).toBe(2)
-    await expect.poll(() => countRequests('session-short-tail', 'before')).toBe(2)
+    await expect.poll(() => countRequests('session-short-tail', 'before')).toBe(1)
     await expect.poll(async () => await page.evaluate(() => window.__probe.windowState().messageCount)).toBe(220)
     await assertPinnedAcrossSettling('Short-tail latest 220')
-    expect(await countRequests('session-short-tail', 'before')).toBe(2)
+    expect(await countRequests('session-short-tail', 'before')).toBe(1)
 })

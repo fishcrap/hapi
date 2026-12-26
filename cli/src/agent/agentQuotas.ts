@@ -1,12 +1,14 @@
 import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
-import type {
-    AgentQuotaAccount,
-    AgentQuotaBucket,
-    AgentQuotasResponse
+import {
+    AgentQuotaAgentSchema,
+    type AgentQuotaAccount,
+    type AgentQuotaAgent,
+    type AgentQuotaBucket,
+    type AgentQuotasResponse
 } from '@hapi/protocol/apiTypes'
 import { buildAgyAcpEnv } from '@/agy/utils/agyAcpBackend'
 import { getDefaultClaudeCodePath } from '@/claude/sdk/utils'
@@ -201,12 +203,22 @@ type PersistedLiveQuotaState = {
     agyUpdatedAt?: number
 }
 
-let cachedResponse: { startedAt: number; expiresAt: number; response: AgentQuotasResponse } | null = null
-let inflightPromise: Promise<AgentQuotasResponse> | null = null
+type QuotaScope = AgentQuotaAgent | 'all'
+const cachedResponses = new Map<QuotaScope, {
+    startedAt: number
+    expiresAt: number
+    enableClaudeQuotaProbe: boolean
+    agyCredentialRevision?: string
+    response: AgentQuotasResponse
+}>()
+const inflightProbes = new Map<QuotaScope, { enableClaudeQuotaProbe: boolean; promise: Promise<AgentQuotasResponse> }>()
 const liveClaudeBuckets = new Map<string, LiveClaudeBucketRecord>()
 let liveAgyTierLabel: string | null = null
 let agyErrorUntil = 0
 let agyErrorNote: string | null = null
+type AgyQuotaAuthPause = { credentialRevision: string; note: string }
+const agyQuotaAuthPauses = new Map<string, AgyQuotaAuthPause>()
+let agyProbeSequence = 0
 let agyProbeInflight: Promise<AgentQuotaAccount> | null = null
 let agyRefreshInflight: Promise<AgentQuotaAccount> | null = null
 
@@ -414,7 +426,7 @@ export function recordCodexRateLimitsUpdate(params: unknown, env: NodeJS.Process
     const record = asRecord(params)
     if (!record) return
     const now = Date.now()
-    cachedResponse = null
+    cachedResponses.clear()
     const dirPath = resolveLiveQuotaStateDir(env)
     if (dirPath) {
         writeAtomicJsonFile(join(dirPath, 'codex.json'), { updatedAt: now })
@@ -455,7 +467,7 @@ export function recordClaudeRateLimitEvent(
         ?? asNonEmptyString(record.accountEmail)
         ?? asNonEmptyString(record.email)
     const accountKey = resolveClaudeSessionAccountKey(env, explicitAccount)
-    cachedResponse = null
+    cachedResponses.clear()
     if (!accountKey) {
         return
     }
@@ -487,7 +499,7 @@ export function recordClaudeRateLimitEvent(
         rateLimitType
     }
     liveClaudeBuckets.set(compKey, bucketRecord)
-    cachedResponse = null
+    cachedResponses.clear()
     const dirPath = resolveLiveQuotaStateDir(env)
     if (dirPath) {
         writeAtomicJsonFile(join(dirPath, claudeBucketFileName(accountKey, rateLimitType)), bucketRecord)
@@ -498,7 +510,7 @@ export function recordAgyTier(tierName: string | null | undefined, env: NodeJS.P
     const normalized = asNonEmptyString(tierName)
     if (normalized) {
         liveAgyTierLabel = normalized
-        cachedResponse = null
+        cachedResponses.clear()
         const dirPath = resolveLiveQuotaStateDir(env)
         if (dirPath) {
             writeAtomicJsonFile(join(dirPath, 'agy.json'), {
@@ -772,7 +784,11 @@ async function runAgyCommand(
             } else {
                 void killProcessByChildProcess(child, true).catch(() => undefined)
             }
-            finish(() => reject(new Error(`Antigravity ${label} timed out`)))
+            const output = { stdout, stderr, exitCode: null }
+            finish(() => {
+                if (agyQuotaAuthNote(output)) resolve(output)
+                else reject(new Error(`Antigravity ${label} timed out`))
+            })
         }, timeoutMs)
 
         child.stdout?.on('data', (chunk) => {
@@ -809,17 +825,64 @@ function cacheAgyError(note: string): void {
     agyErrorNote = note
 }
 
+function agyCredentialRevision(env: NodeJS.ProcessEnv): string {
+    // The quota commands force file-backed authentication. Observe file
+    // metadata so a new sign-in reopens the probe without reading credentials.
+    const file = join(env.HOME || env.USERPROFILE || homedir(), '.gemini', 'antigravity-cli', 'antigravity-oauth-token')
+    try {
+        const { ino, mtimeMs, ctimeMs, size } = statSync(file)
+        return shortHash(`${file}:${ino}:${mtimeMs}:${ctimeMs}:${size}`)
+    } catch {
+        return shortHash(file)
+    }
+}
+
+function getAgyQuotaAuthPause(env: NodeJS.ProcessEnv): AgyQuotaAuthPause | undefined {
+    const key = resolveHapiHomeDir(env)
+    const dir = resolveLiveQuotaStateDir(env)
+    if (dir) {
+        try {
+            const saved = asRecord(JSON.parse(readFileSync(join(dir, 'agy-quota-auth.json'), 'utf8')))
+            const credentialRevision = asNonEmptyString(saved?.credentialRevision)
+            const note = asNonEmptyString(saved?.note)
+            if (credentialRevision && note) return { credentialRevision, note }
+        } catch {
+            // In-memory fallback if the state directory is unavailable.
+        }
+    }
+    return agyQuotaAuthPauses.get(key)
+}
+
+function setAgyQuotaAuthPause(env: NodeJS.ProcessEnv, pause: AgyQuotaAuthPause | null): void {
+    const key = resolveHapiHomeDir(env)
+    if (pause) agyQuotaAuthPauses.set(key, pause)
+    else agyQuotaAuthPauses.delete(key)
+    const dir = resolveLiveQuotaStateDir(env)
+    if (dir) writeAtomicJsonFile(join(dir, 'agy-quota-auth.json'), pause)
+}
+
+function agyQuotaAuthNote(output: AgyCommandOutput): string | null {
+    const text = `${output.stdout}\n${output.stderr}`
+    if (/\bverify your account\b|\baccount[ _-]verification[ _-](?:required|failed)\b/i.test(text)) {
+        return 'Antigravity account verification required'
+    }
+    return hasAgyAuthRequiredOutput(text) ? 'Not signed in to Antigravity' : null
+}
+
+function pausedAgyQuota(note: string, updatedAt: number): AgentQuotaAccount {
+    return { agent: 'agy', available: true, status: 'unauthenticated', buckets: [], note, updatedAt }
+}
+
 type AgyAuthCheck =
     | { outcome: 'authenticated' }
-    | { outcome: 'unauthenticated' }
+    | { outcome: 'unauthenticated'; note: string }
     | { outcome: 'error'; note: string }
 
 function classifyAgyAuthCheck(result: AgyCommandOutput): AgyAuthCheck {
     // The sign-in message can arrive on either stream, but only stdout carries
     // the model listing; a diagnostic on stderr must not stand in for one.
-    if (hasAgyAuthRequiredOutput(`${result.stdout}\n${result.stderr}`)) {
-        return { outcome: 'unauthenticated' }
-    }
+    const note = agyQuotaAuthNote(result)
+    if (note) return { outcome: 'unauthenticated', note }
     if (result.exitCode !== 0) {
         const exitLabel = result.exitCode === null ? 'signal' : `exit ${result.exitCode}`
         return { outcome: 'error', note: `Antigravity auth check failed (${exitLabel})` }
@@ -872,7 +935,12 @@ export async function probeAgyQuota(
 
     const executable = getAgentLaunchCommand('agy', env)
     const refresh = options?.refresh === true
+    const pause = getAgyQuotaAuthPause(env)
+    const credentialRevision = agyCredentialRevision(env)
     if (!refresh) {
+        if (pause?.credentialRevision === credentialRevision) {
+            return pausedAgyQuota(pause.note, updatedAt)
+        }
         if (agyErrorUntil > updatedAt && agyErrorNote) {
             return {
                 agent: 'agy',
@@ -921,6 +989,17 @@ export async function probeAgyQuota(
         return agyRefreshInflight
     }
 
+    const sequence = ++agyProbeSequence
+    const pauseForAuth = (note: string): AgentQuotaAccount => {
+        // Credits may finish after a failed usage query. Only the latest
+        // probe can record its result after a subsequent refresh starts.
+        if (sequence === agyProbeSequence) {
+            setAgyQuotaAuthPause(env, { credentialRevision, note })
+            cachedResponses.delete('agy')
+            cachedResponses.delete('all')
+        }
+        return pausedAgyQuota(note, updatedAt)
+    }
     const probe = (async (): Promise<AgentQuotaAccount> => {
         // A refresh that joined an in-flight probe hands down the deadline it
         // arrived under, so the fresh attempt cannot outlive the response window.
@@ -930,14 +1009,7 @@ export async function probeAgyQuota(
             timeoutMs: agyCommandTimeoutMs(deadlineAt)
         })
         if (auth.outcome === 'unauthenticated') {
-            return {
-                agent: 'agy',
-                available: true,
-                status: 'unauthenticated',
-                buckets: [],
-                note: 'Not signed in to Antigravity',
-                updatedAt
-            }
+            return pauseForAuth(auth.note)
         }
         if (auth.outcome === 'error') {
             return {
@@ -954,27 +1026,20 @@ export async function probeAgyQuota(
         clearAgyErrorCache()
 
         try {
-            // Start both commands before waiting: credits must not wait for
-            // usage, but a failed usage still drops credits instead of
-            // returning partial data.
             const usage = runAgyHeadlessCommand(executable, '/usage', env, agyCommandTimeoutMs(deadlineAt))
-            // If usage fails, credits can run until its own timeout while an explicit refresh starts a new probe.
+            let creditsAuth: AgentQuotaAccount | undefined
             const credits = runAgyHeadlessCommand(executable, '/credits', env, agyCommandTimeoutMs(deadlineAt))
-                .catch(() => ({ stdout: '', stderr: '', exitCode: null }))
+                .then((out) => {
+                    const note = agyQuotaAuthNote(out)
+                    if (note) creditsAuth = pauseForAuth(note)
+                    return out
+                }, () => null)
             const usageOut = await usage
+            const usageAuth = agyQuotaAuthNote(usageOut)
+            if (usageAuth) return pauseForAuth(usageAuth)
+            if (creditsAuth) return creditsAuth
 
             const parsedUsage = parseAgyUsageCommandJson(`${usageOut.stdout}\n${usageOut.stderr}`)
-            if (parsedUsage?.unauthenticated) {
-                clearAgyErrorCache()
-                return {
-                    agent: 'agy',
-                    available: true,
-                    status: 'unauthenticated',
-                    buckets: [],
-                    note: 'Not signed in to Antigravity',
-                    updatedAt
-                }
-            }
 
             if (usageOut.exitCode !== 0 || !parsedUsage) {
                 cacheAgyError('Unable to parse Antigravity quota output')
@@ -989,7 +1054,9 @@ export async function probeAgyQuota(
             }
 
             const creditsOut = await credits
-            const remainingCredits = parseAgyCreditsCommandJson(creditsOut.stdout)
+            if (creditsAuth) return creditsAuth
+            if (pause) setAgyQuotaAuthPause(env, null)
+            const remainingCredits = creditsOut ? parseAgyCreditsCommandJson(creditsOut.stdout) : null
             const creditsLabel = remainingCredits !== null && remainingCredits > 0
                 ? `${remainingCredits.toLocaleString('en-US')} G1 credits`
                 : null
@@ -1266,17 +1333,14 @@ export function _setClaudeStatusProbeForTests(
     claudeStatusProbeOverrideForTests = fn
 }
 
+function unavailableClaudeQuota(updatedAt: number): AgentQuotaAccount {
+    return { agent: 'claude', available: false, status: 'unavailable', buckets: [], updatedAt }
+}
+
 export async function probeClaudeQuota(env: NodeJS.ProcessEnv = process.env): Promise<AgentQuotaAccount> {
     const updatedAt = Date.now()
-    const availability = getAgentAvailability('claude', env)
-    if (!availability.available) {
-        return {
-            agent: 'claude',
-            available: false,
-            status: 'unavailable',
-            buckets: [],
-            updatedAt
-        }
+    if (!getAgentAvailability('claude', env).available) {
+        return unavailableClaudeQuota(updatedAt)
     }
 
     try {
@@ -1399,65 +1463,77 @@ export async function probeClaudeQuota(env: NodeJS.ProcessEnv = process.env): Pr
 }
 
 export async function getAgentQuotasResponse(options?: {
+    agent?: AgentQuotaAgent
     refresh?: boolean
     env?: NodeJS.ProcessEnv
     probeTimeoutMs?: number
+    enableClaudeQuotaProbe?: boolean
 }): Promise<AgentQuotasResponse> {
     const refresh = options?.refresh === true
     const env = options?.env ?? process.env
     const probeTimeoutMs = options?.probeTimeoutMs ?? DEFAULT_PROVIDER_PROBE_TIMEOUT_MS
+    const enableClaudeQuotaProbe = options?.enableClaudeQuotaProbe === true
     const now = Date.now()
     const latestLiveUpdateAt = getLatestLiveQuotaUpdateAt(env)
+    const scope = options?.agent ?? 'all'
+    const cachedResponse = cachedResponses.get(scope)
 
     if (
         !refresh
         && cachedResponse
+        && cachedResponse.enableClaudeQuotaProbe === enableClaudeQuotaProbe
         && cachedResponse.expiresAt > now
         && latestLiveUpdateAt <= cachedResponse.startedAt
+        && (cachedResponse.agyCredentialRevision === undefined
+            || cachedResponse.agyCredentialRevision === agyCredentialRevision(env))
     ) {
         return cachedResponse.response
     }
 
-    if (!refresh && inflightPromise) {
-        return await inflightPromise
+    const inflightProbe = inflightProbes.get(scope)
+    if (!refresh && inflightProbe?.enableClaudeQuotaProbe === enableClaudeQuotaProbe) {
+        return await inflightProbe.promise
     }
 
     const startedAt = Date.now()
+    const agents = scope === 'all' ? AgentQuotaAgentSchema.options : [scope]
+    const probes = {
+        codex: () => probeCodexQuota(env, probeTimeoutMs),
+        agy: () => probeAgyQuota(env, { refresh }),
+        claude: () => enableClaudeQuotaProbe ? probeClaudeQuota(env) : unavailableClaudeQuota(startedAt),
+        cursor: () => probeCursorQuota(env, probeTimeoutMs)
+    }
     const promise = (async (): Promise<AgentQuotasResponse> => {
-        const accounts = await Promise.all([
-            probeCodexQuota(env, probeTimeoutMs),
-            probeAgyQuota(env, { refresh }),
-            probeClaudeQuota(env),
-            probeCursorQuota(env, probeTimeoutMs)
-        ])
-        const fetchedAt = Date.now()
-        const response: AgentQuotasResponse = {
-            accounts,
-            fetchedAt
-        }
-        cachedResponse = {
-            startedAt,
-            expiresAt: fetchedAt + CACHE_TTL_MS,
-            response
+        const accounts = await Promise.all(agents.map((agent) => probes[agent]()))
+        return { accounts, fetchedAt: Date.now() }
+    })().then((response) => {
+        if (inflightProbes.get(scope)?.promise === promise) {
+            const agyPaused = response.accounts.some((account) => account.agent === 'agy' && account.status === 'unauthenticated')
+            cachedResponses.set(scope, {
+                startedAt, expiresAt: response.fetchedAt + CACHE_TTL_MS, enableClaudeQuotaProbe, response,
+                agyCredentialRevision: agyPaused ? getAgyQuotaAuthPause(env)?.credentialRevision : undefined
+            })
         }
         return response
-    })().finally(() => {
-        if (inflightPromise === promise) {
-            inflightPromise = null
+    }).finally(() => {
+        if (inflightProbes.get(scope)?.promise === promise) {
+            inflightProbes.delete(scope)
         }
     })
 
-    inflightPromise = promise
+    inflightProbes.set(scope, { enableClaudeQuotaProbe, promise })
     return await promise
 }
 
 export function _resetAgentQuotasCacheForTests(): void {
-    cachedResponse = null
-    inflightPromise = null
+    cachedResponses.clear()
+    inflightProbes.clear()
     liveClaudeBuckets.clear()
     liveAgyTierLabel = null
     agyErrorUntil = 0
     agyErrorNote = null
+    agyQuotaAuthPauses.clear()
+    agyProbeSequence++
     agyProbeInflight = null
     agyRefreshInflight = null
     claudeStatusProbeOverrideForTests = null

@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import type { Session } from '../sync/syncEngine'
 import type {
     ModelErrorNotification,
@@ -17,7 +18,8 @@ export class PushNotificationChannel implements NotificationChannel {
         private readonly pushService: PushService,
         private readonly sseManager: SSEManager,
         private readonly visibilityTracker: VisibilityTracker,
-        _appUrl: string
+        _appUrl: string,
+        private readonly pushInForeground = false
     ) {}
 
     /**
@@ -92,22 +94,38 @@ export class PushNotificationChannel implements NotificationChannel {
         }
 
         const url = payload.data?.url ?? this.buildSessionPath(session.id)
-        if (this.visibilityTracker.hasVisibleConnection(session.namespace)) {
-            const delivered = await this.sseManager.sendToast(session.namespace, {
-                type: 'toast',
-                data: {
-                    title: payload.title,
-                    body: payload.body,
-                    sessionId: session.id,
-                    url
-                }
-            })
+        const visible = this.visibilityTracker.hasVisibleConnection(session.namespace)
+        // Send live notification metadata to hidden global streams too: browsers
+        // without a Push subscription can display a local system notification.
+        // sendToast only counts visible recipients for remote-push suppression.
+        const toastDelivery = this.sseManager.sendToast(session.namespace, {
+            type: 'toast',
+            namespace: session.namespace,
+            data: {
+                title: payload.title,
+                body: payload.body,
+                sessionId: session.id,
+                url,
+                notificationId: randomUUID(),
+                notificationAt: Date.now()
+            }
+        }, { includeHidden: true }).then(delivered => {
             if (delivered > 0) {
                 this.logBranch(method, session.namespace, 'sse-toast-delivered', `count=${delivered}`)
-                return
+            } else {
+                this.logBranch(method, session.namespace, 'sse-toast-zero', 'no visible delivery')
             }
-            this.logBranch(method, session.namespace, 'sse-toast-zero', 'visible but delivered=0')
-        } else {
+            return delivered
+        }).catch(() => {
+            this.logBranch(method, session.namespace, 'sse-toast-failed')
+            return 0
+        })
+        // A slow visible SSE client must not hold up system notifications
+        // when foreground Web Push is enabled. The toast has its own catch.
+        if (visible && !this.pushInForeground && (await toastDelivery) > 0) {
+            return
+        }
+        if (!visible) {
             this.logBranch(method, session.namespace, 'not-visible')
         }
 

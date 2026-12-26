@@ -193,7 +193,12 @@ export type SessionContentMatchesResponse = {
 export type SessionResponse = { session: Session }
 export type MessagesResponse = {
     messages: DecryptedMessage[]
+    /** Complete changes outside this cursor page, including edits to existing rows.
+     * Absent when a full reconciliation is still required. */
+    windowUpdates?: DecryptedMessage[]
     page: {
+        /** Opaque, session-scoped validation of the web client's cached message window. */
+        windowVersion?: string
         /** Readable revision covered by this tail snapshot; absent on history pages. */
         readThroughRevision?: number
         direction: 'latest' | 'before' | 'after'
@@ -1094,7 +1099,11 @@ export const AgentQuotaAccountSchema = z.object({
 })
 export type AgentQuotaAccount = z.infer<typeof AgentQuotaAccountSchema>
 
+export const AgentQuotaAgentSchema = z.enum(['codex', 'agy', 'claude', 'cursor'])
+export type AgentQuotaAgent = z.infer<typeof AgentQuotaAgentSchema>
+
 export const AgentQuotasRequestSchema = z.object({
+    agent: AgentQuotaAgentSchema.optional(),
     refresh: z.boolean().optional()
 })
 export type AgentQuotasRequest = z.infer<typeof AgentQuotasRequestSchema>
@@ -1221,6 +1230,21 @@ export type FileReadResponse = {
     modified?: number
     error?: string
     reason?: FileReadFailureReason
+}
+
+export const WorkspaceFilePreviewQuerySchema = z.object({
+    path: z.string().min(1).max(8192),
+    page: z.coerce.number().int().nonnegative().optional()
+})
+
+export const WorkspaceFilePreviewRequestSchema = WorkspaceFilePreviewQuerySchema.extend({
+    cwd: z.string().min(1),
+    page: z.number().int().nonnegative().optional()
+})
+
+export type WorkspaceFilePreviewRequest = z.infer<typeof WorkspaceFilePreviewRequestSchema>
+export type WorkspaceFilePreviewResponse = FileReadResponse & {
+    pagination?: { page: number; pageCount: number }
 }
 
 export type GeneratedImageResponse = {

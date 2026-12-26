@@ -20,6 +20,7 @@ import type { Machine, SyncEngine } from '../../sync/syncEngine'
 import { RpcTargetMissingError } from '../../sync/rpcGateway'
 import type { WebAppEnv } from '../middleware/auth'
 import { requireMachine } from './guards'
+import { AgentQuotaAgentSchema } from '@hapi/protocol/apiTypes'
 import {
     QueryUsageRequestSchema,
     SaveUsageQuerySettingsRequestSchema,
@@ -391,9 +392,17 @@ export function createMachinesRoutes(
 
         const refreshQuery = c.req.query('refresh')
         const refresh = refreshQuery === '1' || refreshQuery === 'true'
+        const agent = AgentQuotaAgentSchema.optional().safeParse(c.req.query('agent'))
+        if (!agent.success) return c.json({ error: 'agent must be codex, agy, claude, or cursor' }, 400)
+        if (agent.data && !machine.metadata.capabilities.includes(MACHINE_CAPABILITIES.ScopedAgentQuotas)) {
+            return c.json({
+                error: 'This runner must be upgraded before querying a single agent’s quotas',
+                code: 'runner_upgrade_required'
+            }, 409)
+        }
 
         try {
-            return c.json(await engine.getAgentQuotas(machineId, { refresh }))
+            return c.json(await engine.getAgentQuotas(machineId, agent.data ? { refresh, agent: agent.data } : { refresh }))
         } catch (error) {
             return c.json({
                 error: error instanceof Error ? error.message : 'Failed to inspect Agent quotas',

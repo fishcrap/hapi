@@ -386,6 +386,11 @@ export class MessageService {
         }
     }
 
+    getWindowUpdates(sessionId: string, since: string, current: string, delivered: DecryptedMessage[]): DecryptedMessage[] | null {
+        const changes = this.store.messages.getWindowChanges(sessionId, since, current, new Set(delivered.map(row => row.id)))
+        return changes ? toVisibleDecryptedMessages(changes) : null
+    }
+
     getMessagesPage(
         sessionId: string,
         options: {

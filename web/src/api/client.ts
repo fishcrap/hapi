@@ -53,6 +53,7 @@ import type {
 import type {
     AgyModelsResponse,
     AgentAvailabilityResponse,
+    AgentQuotasRequest,
     AgentQuotasResponse,
     CodexModelsResponse,
     CursorMigrateOutcome,
@@ -62,6 +63,7 @@ import type {
     DeleteUploadResponse,
     DshModelsResponse,
     FileReadResponse,
+    WorkspaceFilePreviewResponse,
     GitCommandResponse,
     GrokModelsResponse,
     KimiModelsResponse,
@@ -323,6 +325,20 @@ export class ApiError extends Error {
         this.status = status
         this.code = code
         this.body = body
+    }
+}
+
+/**
+ * A request the page cut on purpose, because something took its place before
+ * the answer came: another request for the same page, a newer sync of the
+ * window. Not a line that failed and not a page that timed out.
+ */
+export class SupersededRequestError extends Error {
+    readonly superseded = true
+
+    constructor(what: string) {
+        super(what)
+        this.name = 'SupersededRequestError'
     }
 }
 
@@ -804,6 +820,18 @@ export class ApiClient {
         )
     }
 
+    async getHistoryCommand(sessionId: string, messageId: string, signal: AbortSignal) {
+        return this.request<{ callId: string; key: 'input' | 'output'; body: Record<string, unknown> }>(
+            `/api/sessions/${encodeURIComponent(sessionId)}/messages/${encodeURIComponent(messageId)}/command`,
+            { signal }
+        )
+    }
+
+    /**
+     * `signal` is the transport's own and cuts the request when it aborts. It
+     * is not part of `options`: the page's query is what the pagination
+     * fixtures record, on every platform.
+     */
     async getMessages(
         sessionId: string,
         options: {
@@ -813,19 +841,25 @@ export class ApiClient {
             afterAt?: number | null
             untilSeq?: number | null
             untilAt?: number | null
+            sinceWindowVersion?: string
             epoch?: number | null
             limit?: number
-        }
+        },
+        signal?: AbortSignal
     ): Promise<MessagesResponse> {
         const params = new URLSearchParams()
         if (options.beforeAt !== undefined && options.beforeAt !== null) {
+            params.set('historyPreview', '1')
             params.set('beforeAt', `${options.beforeAt}`)
+        } else {
+            params.set('windowVersion', '1')
         }
         if (options.beforeSeq !== undefined && options.beforeSeq !== null) {
             params.set('beforeSeq', `${options.beforeSeq}`)
         }
         if (options.afterAt !== undefined && options.afterAt !== null) {
             params.set('afterAt', `${options.afterAt}`)
+            if (options.sinceWindowVersion) params.set('sinceWindowVersion', options.sinceWindowVersion)
         }
         if (options.afterSeq !== undefined && options.afterSeq !== null) {
             params.set('afterSeq', `${options.afterSeq}`)
@@ -845,12 +879,17 @@ export class ApiClient {
 
         const qs = params.toString()
         const url = `/api/sessions/${encodeURIComponent(sessionId)}/messages${qs ? `?${qs}` : ''}`
-        return await this.request<MessagesResponse>(url)
+        return await this.request<MessagesResponse>(url, { signal })
     }
 
-    async getMessageContext(sessionId: string, messageId: string): Promise<MessageContextResponse | null> {
+    async getMessageContext(
+        sessionId: string,
+        messageId: string,
+        options: { signal?: AbortSignal } = {}
+    ): Promise<MessageContextResponse | null> {
         return await this.request<MessageContextResponse | null>(
-            `/api/sessions/${encodeURIComponent(sessionId)}/messages/${encodeURIComponent(messageId)}/context`
+            `/api/sessions/${encodeURIComponent(sessionId)}/messages/${encodeURIComponent(messageId)}/context`,
+            { signal: options.signal }
         )
     }
 
@@ -920,6 +959,11 @@ export class ApiClient {
         if (maxBytes !== undefined) params.set('maxBytes', String(maxBytes))
         const url = `/api/sessions/${encodeURIComponent(sessionId)}/file?${params.toString()}`
         return await this.request<FileReadResponse>(url, signal ? { signal } : undefined)
+    }
+
+    async previewWorkspaceFile(sessionId: string, path: string, page: number): Promise<WorkspaceFilePreviewResponse> {
+        const params = new URLSearchParams({ path, page: String(page) })
+        return await this.request<WorkspaceFilePreviewResponse>(`/api/sessions/${encodeURIComponent(sessionId)}/file-preview?${params.toString()}`)
     }
 
     async listSessionDirectory(sessionId: string, path?: string): Promise<ListDirectoryResponse> {
@@ -1421,9 +1465,12 @@ export class ApiClient {
         return await this.request<UsageQuotasResponse>(`/api/usage/quotas${refresh ? '?refresh=1' : ''}`)
     }
 
-    async getMachineAgentQuotas(machineId: string, refresh?: boolean): Promise<AgentQuotasResponse> {
+    async getMachineAgentQuotas(machineId: string, options?: AgentQuotasRequest): Promise<AgentQuotasResponse> {
+        const params = new URLSearchParams()
+        if (options?.agent) params.set('agent', options.agent)
+        if (options?.refresh) params.set('refresh', '1')
         return await this.request<AgentQuotasResponse>(
-            `/api/machines/${encodeURIComponent(machineId)}/agent-quotas${refresh ? '?refresh=1' : ''}`
+            `/api/machines/${encodeURIComponent(machineId)}/agent-quotas${params.size ? `?${params}` : ''}`
         )
     }
 

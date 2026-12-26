@@ -46,10 +46,10 @@ describe('Pi conversation-history hub integration', () => {
                 path: '/tmp/project', host: 'localhost', flavor: 'grok', grokSessionId: 'grok-native',
             }, null, 'default')
 
-            const piWait = (engine as any).waitForExactNativeForkBound(
+            const piWait = (engine as any).waitForExactNativeSessionBound(
                 pi.id, 'pi-native', 'piSessionId', true
             )
-            expect(await (engine as any).waitForExactNativeForkBound(
+            expect(await (engine as any).waitForExactNativeSessionBound(
                 grok.id, 'grok-native', 'grokSessionId', false
             )).toBe(true)
 
@@ -107,7 +107,7 @@ describe('Pi conversation-history hub integration', () => {
                 return { type: 'success', sessionId: args[12] }
             }
             const exactBinds: unknown[][] = []
-            ;(engine as any).waitForExactNativeForkBound = async (...args: unknown[]) => {
+            ;(engine as any).waitForExactNativeSessionBound = async (...args: unknown[]) => {
                 exactBinds.push(args)
                 return true
             }
@@ -169,7 +169,7 @@ describe('Pi conversation-history hub integration', () => {
             }
             ;(engine as any).rpcGateway.stopSession = async () => true
             const exactBinds: unknown[][] = []
-            ;(engine as any).waitForExactNativeForkBound = async (...args: unknown[]) => {
+            ;(engine as any).waitForExactNativeSessionBound = async (...args: unknown[]) => {
                 expect(engine.getSession(String(args[0]))?.metadata?.opencodeForkPending).toBe(true)
                 exactBinds.push(args)
                 return true

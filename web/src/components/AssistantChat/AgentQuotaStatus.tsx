@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
-import type { AgentQuotaBucket, AgentQuotasResponse } from '@hapi/protocol/apiTypes'
+import { AgentQuotaAgentSchema, type AgentQuotaBucket, type AgentQuotasResponse } from '@hapi/protocol/apiTypes'
 import * as Popover from '@radix-ui/react-popover'
-import { useQuery } from '@tanstack/react-query'
+import { skipToken, useQuery } from '@tanstack/react-query'
 import { useAppContext } from '@/lib/app-context'
 import { queryKeys } from '@/lib/query-keys'
 import { useTranslation } from '@/lib/use-translation'
@@ -95,9 +95,11 @@ export function AgentQuotaStatus(props: { machineId: string; agentFlavor: string
     const { api } = useAppContext()
     const { t, locale } = useTranslation()
     const now = useNow(COUNTDOWN_TICK_MS)
+    const parsed = AgentQuotaAgentSchema.safeParse(props.agentFlavor)
+    const agent = parsed.success ? parsed.data : undefined
     const query = useQuery({
-        queryKey: queryKeys.machineAgentQuotas(props.machineId),
-        queryFn: async () => await api.getMachineAgentQuotas(props.machineId),
+        queryKey: queryKeys.machineAgentQuotas(props.machineId, agent),
+        queryFn: agent ? () => api.getMachineAgentQuotas(props.machineId, { agent }) : skipToken,
         staleTime: 60_000,
         refetchInterval: QUOTA_REFRESH_INTERVAL_MS,
         retry: false

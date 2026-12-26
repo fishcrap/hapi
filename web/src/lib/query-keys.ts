@@ -1,3 +1,5 @@
+import type { AgentQuotaAgent } from '@hapi/protocol/apiTypes'
+
 export const queryKeys = {
     sessions: ['sessions'] as const,
     scratchlistSessionIds: ['scratchlist-session-ids'] as const,
@@ -10,7 +12,7 @@ export const queryKeys = {
     passkeys: ['passkeys'] as const,
     usageSummary: (range: string, timeZone: string) => ['usage-summary', range, timeZone] as const,
     usageQuotas: ['usage-quotas'] as const,
-    machineAgentQuotas: (machineId: string) => ['machine-agent-quotas', machineId] as const,
+    machineAgentQuotas: (machineId: string, agent?: AgentQuotaAgent) => ['machine-agent-quotas', machineId, agent] as const,
     machineCodexModels: (machineId: string) => ['machine-codex-models', machineId] as const,
     machineAgentAvailability: (machineId: string) => ['machine-agent-availability', machineId] as const,
     sessionCodexModels: (sessionId: string) => ['session-codex-models', sessionId] as const,
@@ -18,6 +20,7 @@ export const queryKeys = {
     sessionFiles: (sessionId: string, query: string) => ['session-files', sessionId, query] as const,
     sessionDirectory: (sessionId: string, path: string) => ['session-directory', sessionId, path] as const,
     sessionFile: (sessionId: string, path: string) => ['session-file', sessionId, path] as const,
+    workspaceFilePreview: (sessionId: string, path: string, page: number) => ['workspace-file-preview', sessionId, path, page] as const,
     gitFileDiff: (sessionId: string, path: string, staged?: boolean) => [
         'git-file-diff',
         sessionId,

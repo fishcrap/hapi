@@ -4,6 +4,7 @@ import type { SessionMetadataSummary } from '@/types/api'
 import { memo, useEffect, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent, type ReactNode } from 'react'
 import { getClaudeModelLabel, isObject, safeStringify } from '@hapi/protocol'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
+import { hasCommandPreview, HistoryCommand } from './HistoryCommand'
 import { CodeBlock } from '@/components/CodeBlock'
 import { MarkdownRenderer } from '@/components/MarkdownRenderer'
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogTrigger } from '@/components/ui/dialog'
@@ -11,6 +12,8 @@ import { PermissionFooter, permissionFooterContent } from '@/components/ToolCard
 import { CodexPlanFooter } from '@/components/ToolCard/CodexPlanFooter'
 import { AskUserQuestionFooter } from '@/components/ToolCard/AskUserQuestionFooter'
 import { RequestUserInputFooter } from '@/components/ToolCard/RequestUserInputFooter'
+import { CodexAsyncQuestionFooter } from '@/components/ToolCard/CodexAsyncQuestionFooter'
+import { codexAsyncReplyLocalId } from '@/components/ToolCard/codexAsyncQuestion'
 import { isAskUserQuestionToolName } from '@/components/ToolCard/askUserQuestion'
 import { isRequestUserInputToolName } from '@/components/ToolCard/requestUserInput'
 import { getToolPresentation } from '@/components/ToolCard/knownTools'
@@ -316,7 +319,7 @@ function renderToolInput(block: ToolCallBlock, surface: 'inline' | 'dialog' = 'i
     // dialog surface (button-free) keeps the toggle.
     const codeBlockSurfaceProps = surface === 'dialog'
         ? { size: 'comfortable' as const, scrollY: true }
-        : { showWrapToggle: false }
+        : { showWrapToggle: false, showCopyButton: !hasCommandPreview(block) }
     const toolName = block.tool.name
     const input = block.tool.input
 
@@ -450,6 +453,15 @@ export function ToolDetailDialogContent(props: {
     )
 }
 
+export function ToolDetails(props: Pick<ToolCardProps, 'api' | 'sessionId' | 'metadata' | 'block'>) {
+    if (!hasCommandPreview(props.block)) return <ToolDetailDialogContent {...props} />
+    return (
+        <HistoryCommand {...props}>
+            {block => <ToolDetailDialogContent block={block} metadata={props.metadata} />}
+        </HistoryCommand>
+    )
+}
+
 function ToolCardInner(props: ToolCardProps) {
     const { t } = useTranslation()
     const [detailsOpen, setDetailsOpen] = useState(false)
@@ -492,7 +504,8 @@ function ToolCardInner(props: ToolCardProps) {
     const isRequestUserInput = isRequestUserInputToolName(toolName)
     const isQuestionTool = isAskUserQuestion || isRequestUserInput
     const showsPermissionFooter = permissionFooterContent(permission, toolName, props.block.tool.input) !== null
-    const hasBody = showInline || taskSummary !== null || showsPermissionFooter
+    const isLegacyAsyncQuestion = codexAsyncReplyLocalId(props.block.tool, props.sessionId) !== null
+    const hasBody = showInline || taskSummary !== null || showsPermissionFooter || isLegacyAsyncQuestion
     // Header/content padding already supplies 12-16px below timing; add only
     // the remainder needed to match the detail dialog's 16px section gap.
     const inlineBodySpacing = props.block.tool.state === 'pending'
@@ -597,7 +610,7 @@ function ToolCardInner(props: ToolCardProps) {
                         <DialogHeader className="text-left">
                             <DialogTitle>{toolTitle}</DialogTitle>
                         </DialogHeader>
-                        <ToolDetailDialogContent block={props.block} metadata={props.metadata} />
+                        <ToolDetails {...props} />
                     </DialogContent>
                 </Dialog>
             </CardHeader>
@@ -657,7 +670,11 @@ function ToolCardInner(props: ToolCardProps) {
                     {(toolName === 'ExitPlanMode' || toolName === 'exit_plan_mode') && !permission ? (
                         <CodexPlanFooter planId={props.block.tool.id} />
                     ) : null}
-                    {isAskUserQuestion && permission?.status === 'pending' ? (
+                    {isLegacyAsyncQuestion ? (
+                        <CodexAsyncQuestionFooter key={`${props.sessionId}:${props.block.tool.id}`}
+                            api={props.api} sessionId={props.sessionId} tool={props.block.tool}
+                            disabled={props.disabled} onDone={props.onDone} />
+                    ) : isAskUserQuestion && permission?.status === 'pending' ? (
                         <AskUserQuestionFooter
                             api={props.api}
                             sessionId={props.sessionId}

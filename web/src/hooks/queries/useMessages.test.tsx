@@ -1,4 +1,4 @@
-import { renderHook, waitFor } from '@testing-library/react'
+import { act, renderHook, waitFor } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { ApiClient } from '@/api/client'
 import type { DecryptedMessage } from '@/types/api'
@@ -47,7 +47,7 @@ describe('useMessages search-target initialization', () => {
 })
 
 describe('useMessages cachedTailFirstFrame composition', () => {
-    const tailSessionId = 'use-messages-cached-tail-first-frame'
+    let tailSessionId: string
 
     afterEach(() => {
         clearMessageWindow(tailSessionId)
@@ -55,7 +55,8 @@ describe('useMessages cachedTailFirstFrame composition', () => {
         vi.restoreAllMocks()
     })
 
-    function seedTailWindow(options: { requiresLatestReset?: boolean } = {}) {
+    function seedTailWindow(options: { requiresLatestReset?: boolean; windowVersion?: string } = {}) {
+        tailSessionId = 'use-messages-cached-tail-first-frame-' + (options.windowVersion ?? (options.requiresLatestReset ? 'reset' : 'legacy'))
         const cachedMessage = {
             id: 'cached-tail-message',
             role: 'agent',
@@ -72,12 +73,13 @@ describe('useMessages cachedTailFirstFrame composition', () => {
             newestPositionAt: 2_000,
             newestPositionSeq: 2,
             epoch: 1,
+            windowVersion: options.windowVersion,
             ...(options.requiresLatestReset ? { requiresLatestReset: true } : {}),
         }))
     }
 
-    it('marks a hydrated tail window while the authoritative sync is in flight', async () => {
-        seedTailWindow()
+    it.each([undefined, 'tag-a'])('marks a hydrated tail window during sync (version %s)', async (windowVersion) => {
+        seedTailWindow({ windowVersion })
         // The latest-page fetch never settles: the fast-path signal must not
         // depend on the sync resolving.
         const api = { getMessages: vi.fn(() => new Promise(() => {})) } as unknown as ApiClient
@@ -102,5 +104,67 @@ describe('useMessages cachedTailFirstFrame composition', () => {
         expect(result.current.cachedTailFirstFrame).toBe(false)
         expect(result.current.isCatchingUpFromCache).toBe(false)
         expect(result.current.isSyncingTail).toBe(true)
+    })
+})
+
+describe('useMessages load status', () => {
+    const loadSessionId = 'use-messages-load-status'
+
+    afterEach(() => {
+        clearMessageWindow(loadSessionId)
+        sessionStorage.clear()
+        vi.restoreAllMocks()
+    })
+
+    function page(text: string) {
+        const message = {
+            id: `m-${text}`,
+            role: 'agent',
+            content: { type: 'text', text },
+            createdAt: 1_000,
+            seq: 1,
+            invokedAt: 1_000,
+        } as unknown as DecryptedMessage
+        return {
+            messages: [message],
+            page: { direction: 'latest', limit: 20, epoch: 1, reset: false, hasMore: false }
+        } as never
+    }
+
+    it('reads as loading before anything was read, and as failed after a sync that failed', async () => {
+        const api = { getMessages: vi.fn().mockRejectedValue(new Error('Failed to fetch')) } as unknown as ApiClient
+        const { result } = renderHook(() => useMessages(api, loadSessionId))
+
+        expect(result.current.loadStatus).toBe('loading')
+        await waitFor(() => expect(result.current.loadStatus).toBe('failed'))
+        expect(result.current.warning).toBe('Failed to fetch')
+    })
+
+    it('Retry asks for the messages again at once, and the load is over when they come', async () => {
+        const getMessages = vi.fn()
+            .mockRejectedValueOnce(new Error('Failed to fetch'))
+            .mockResolvedValue(page('here it is'))
+        // One api for the hook's life: the sync is asked for by an effect that depends on it.
+        const api = { getMessages } as unknown as ApiClient
+        const { result } = renderHook(() => useMessages(api, loadSessionId))
+        await waitFor(() => expect(result.current.loadStatus).toBe('failed'))
+
+        await act(async () => {
+            await result.current.retryLoad()
+        })
+
+        // The first page again.
+        expect(getMessages).toHaveBeenCalledTimes(2)
+        // The window publishes on the next frame; nothing was asked again after the page landed.
+        await waitFor(() => expect(result.current.loadStatus).toBe('ready'))
+        expect(getMessages).toHaveBeenCalledTimes(2)
+        expect(result.current.messages).toHaveLength(1)
+    })
+
+    it('reads as ready for a search-target open, which loads its page by itself', async () => {
+        const api = { getMessages: vi.fn(() => new Promise(() => {})) } as unknown as ApiClient
+        const { result } = renderHook(() => useMessages(api, loadSessionId, { skipInitialTailSync: true }))
+
+        expect(result.current.loadStatus).toBe('ready')
     })
 })

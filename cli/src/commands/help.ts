@@ -40,6 +40,8 @@ Examples:
   hapi                       Choose an installed agent
   hapi claude --resume       Resume a Claude session
   hapi codex --yolo          Start Codex with automatic approvals
+  hapi codex --proxy-port 7897   Use a local HTTP proxy
+  hapi codex --no-proxy      Start Codex with a direct connection
   hapi auth login            Configure authentication
 
 Agent options belong after the agent name; supported options vary by agent.

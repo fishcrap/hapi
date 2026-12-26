@@ -108,7 +108,8 @@ window.__probe = {
 //   of returning the legacy full 200-row page used by this fixture by default.
 // - ?slowBefore=1 — add latency to older-page responses. Use holdBefore /
 //   releaseBefore for tests that require a request to remain in flight.
-// - ?cachedReentry=1 — hydrate one cached message before activation, so the
+// - ?versioned=1 — emulate Hub window tags and an unchanged cursor response.
+// - ?cachedReentry=1 — hydrate a cached page before activation, so the
 //   latest-tail refresh path can be tested independently from a cold window.
 // - ?holdLatest=1 — hold the latest response until `window.__probe.releaseLatest`
 //   is called, making the cached first paint observable.
@@ -134,6 +135,8 @@ const filteredOlder = fixtureParams.has('filteredOlder')
 const epochBump = fixtureParams.has('epochBump')
 const coldInitial = fixtureParams.has('coldInitial')
 const slowBefore = fixtureParams.has('slowBefore')
+const versioned = fixtureParams.has('versioned')
+const changedTail = versioned && fixtureParams.has('changedTail')
 const cachedReentry = fixtureParams.has('cachedReentry')
 const holdLatest = fixtureParams.has('holdLatest')
 if (sessionSwitch) {
@@ -351,7 +354,7 @@ const allMessages: DecryptedMessage[] = Array.from({ length: TOTAL_MESSAGES }, (
 })
 
 if (cachedReentry) {
-    const cachedMessages = allMessages.slice(-200)
+    const cachedMessages = changedTail ? allMessages.slice(-228, -28) : allMessages.slice(-200)
     const cachedOldest = cachedMessages[0]
     const cachedNewest = cachedMessages.at(-1)
     if (!cachedOldest || !cachedNewest) throw new Error('Expected cached fixture messages')
@@ -359,6 +362,7 @@ if (cachedReentry) {
     const newestPosition = positionOf(cachedNewest)
     sessionStorage.setItem(`hapi:message-window:v2:${SESSION_ID}`, JSON.stringify({
         messages: cachedMessages,
+        windowVersion: versioned ? 'fixture-tag' : undefined,
         hasMore: true,
         oldestPositionAt: oldestPosition.at,
         oldestPositionSeq: oldestPosition.seq,
@@ -401,6 +405,7 @@ const fakeApi = {
         beforeSeq?: number | null
         afterAt?: number | null
         afterSeq?: number | null
+        sinceWindowVersion?: string
     }): Promise<MessagesResponse> => {
         const sourceMessages = sessionSwitch
             ? (sessionMessagesById[requestedSessionId] ?? [])
@@ -430,6 +435,17 @@ const fakeApi = {
             await latestResponseGate
         }
 
+        if (direction === 'after' && versioned) {
+            if (changedTail && latestResponseGate) await latestResponseGate
+            return {
+                messages: sourceMessages.filter(m => (m.seq ?? 0) > (query.afterSeq ?? 0)),
+                ...(changedTail && query.sinceWindowVersion === 'fixture-tag' ? { windowUpdates: [] } : {}),
+                page: pageFrom(sourceMessages, {
+                    direction: 'after', limit, windowVersion: changedTail ? 'next-tag' : 'fixture-tag',
+                    nextBeforeSeq: null, nextBeforeAt: null
+                })
+            }
+        }
         if (direction === 'before') {
             beforeAttempts += 1
             if (beforeAttempts <= failBeforeCount) {
@@ -478,7 +494,8 @@ const fakeApi = {
             page: pageFrom(pageMessages, {
                 direction: 'latest',
                 limit,
-                reset: true,
+                reset: rewritten,
+                windowVersion: versioned ? 'fixture-tag' : undefined,
                 hasMore: sourceMessages.length > pageMessages.length
             })
         }
@@ -504,6 +521,8 @@ function FixtureThreadSession(props: { activeSessionId: string }) {
         messages,
         warning,
         isSyncingTail,
+        cachedTailFirstFrame,
+        isCatchingUpFromCache,
         isLoadingMore,
         hasMore,
         messagesVersion,
@@ -572,6 +591,8 @@ function FixtureThreadSession(props: { activeSessionId: string }) {
                 onRefresh={() => {}}
                 onViewModeChange={setViewMode}
                 isSyncingTail={isSyncingTail}
+                cachedTailFirstFrame={cachedTailFirstFrame}
+                isCatchingUpFromCache={isCatchingUpFromCache}
                 messagesWarning={warning}
                 hasMoreMessages={hasMore}
                 isLoadingMoreMessages={isLoadingMore}

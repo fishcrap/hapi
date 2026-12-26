@@ -20,6 +20,9 @@ const NOT_SETTINGS_KEYS = new Set([
     'hapi-static-',
     'hapi:static-cache-version',
     'hapi:hub-web-build',
+    'hapi.localNotifications.v1',
+    'hapi.localNotifications',
+    'hapi-local-',
     // Trust grant: an imported file must not be able to allow link schemes
     'hapi-allowed-schemes',
     // Data, drafts, history, last-used values

@@ -22,7 +22,7 @@ export function startRunnerControlServer({
   stopSession: (sessionId: string) => Promise<'stopped' | 'already_gone' | 'still_alive' | 'unknown'>;
   spawnSession: (options: SpawnSessionOptions) => Promise<SpawnSessionResult>;
   requestShutdown: () => void;
-  onHappySessionWebhook: (sessionId: string, metadata: Metadata) => void;
+  onHappySessionWebhook: (sessionId: string, metadata: Metadata, ready?: boolean) => void;
 }): Promise<{ port: number; stop: () => Promise<void> }> {
   return new Promise((resolve) => {
     const app = fastify({
@@ -34,20 +34,19 @@ export function startRunnerControlServer({
     app.setSerializerCompiler(serializerCompiler);
     const typed = app.withTypeProvider<ZodTypeProvider>();
 
-    // Session reports itself after creation
-    typed.post('/session-started', {
-      schema: {
-        body: z.object({
-          sessionId: z.string(),
-          metadata: z.any() // Metadata type from API
-        }),
-        response: {
-          200: z.object({
-            status: z.literal('ok')
-          })
-        }
-      }
-    }, async (request) => {
+    const sessionWebhookSchema = {
+      body: z.object({ sessionId: z.string(), metadata: z.any() }),
+      response: { 200: z.object({ status: z.literal('ok') }) }
+    };
+
+    // A slow recovery can establish process ownership before it accepts input.
+    typed.post('/session-owned', { schema: sessionWebhookSchema }, async (request) => {
+      const { sessionId, metadata } = request.body;
+      onHappySessionWebhook(sessionId, metadata, false);
+      return { status: 'ok' as const };
+    });
+
+    typed.post('/session-started', { schema: sessionWebhookSchema }, async (request) => {
       const { sessionId, metadata } = request.body;
 
       logger.debug(`[CONTROL SERVER] Session started: ${sessionId}`);

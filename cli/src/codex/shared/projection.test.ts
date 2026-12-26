@@ -140,6 +140,32 @@ describe('shared history projection', () => {
         ]);
     });
 
+    it('retains stable replay IDs across failure and writes fork metadata once after recovery', async () => {
+        let metadata: Record<string, unknown> = {};
+        const update = vi.fn((fn: (value: Record<string, unknown>) => Record<string, unknown>) => { metadata = fn(metadata); });
+        const session = { getMetadata: () => metadata, updateMetadata: update } as unknown as ApiSessionClient;
+        const projection = new SharedCodexProjection(session, 'thread', async () => {});
+        const snapshot = { turns: [{ id: 'turn', status: 'completed', items: [
+            { id: 'prompt', type: 'userMessage', clientId: 'original', content: [{ type: 'text', text: 'question' }] },
+            { id: 'reply', type: 'agentMessage', text: 'answer' }
+        ] }] };
+        const deliver = vi.fn<NonNullable<Parameters<SharedCodexProjection['history']>[1]>>()
+            .mockRejectedValueOnce(new Error('interrupted')).mockResolvedValue(undefined);
+        await expect(projection.history(snapshot, deliver)).rejects.toThrow('interrupted');
+        expect(update).not.toHaveBeenCalled();
+        expect(projection.turnFor('original')).toBeUndefined();
+        await projection.history(snapshot, deliver);
+        expect(projection.turnFor('original')).toBe('turn');
+        expect(deliver.mock.calls[1]).toEqual(deliver.mock.calls[0]);
+        expect(deliver.mock.calls[1]![0]).toEqual([
+            { localId: 'original', role: 'user', text: 'question' },
+            expect.objectContaining({ localId: 'codex:thread:turn:reply:agent_message', role: 'agent' })
+        ]);
+        expect(update).toHaveBeenCalledOnce();
+        expect(metadata.conversationHistoryTurns).toEqual({ original: 'turn' });
+        expect(metadata.conversationHistoryPoints).toEqual({ original: true });
+    });
+
     it('projects accepted batch members under their original IDs and one native turn', async () => {
         let metadata: Record<string, unknown> = {};
         const user = vi.fn();

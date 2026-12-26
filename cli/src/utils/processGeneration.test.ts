@@ -6,7 +6,7 @@ vi.mock('node:fs', async (importOriginal) => {
     return { ...actual, readFileSync: vi.fn(actual.readFileSync) }
 })
 
-import { getSystemBootId, getProcessThreadGroupId, normalizeBootId } from './process'
+import { getSystemBootId, getProcessThreadGroupId, isProcessAlive, normalizeBootId } from './process'
 
 const originalPlatform = Object.getOwnPropertyDescriptor(process, 'platform')!
 const bootId = 'e7c92900-5693-4ba0-b40c-9dfc57512edb'
@@ -19,9 +19,25 @@ function platform(value: string) {
 afterEach(() => {
     Object.defineProperty(process, 'platform', originalPlatform)
     read.mockReset()
+    vi.restoreAllMocks()
 })
 
 describe('Linux recovered process identity', () => {
+    it.each(['Z', 'X', 'x'])('rejects an unreaped process with state %s despite a successful signal probe', state => {
+        platform('linux')
+        vi.spyOn(process, 'kill').mockReturnValue(true)
+        read.mockReturnValue(`2109 (command ) with spaces) ${state} 2108 0 0`)
+        expect(isProcessAlive(2109)).toBe(false)
+        expect(read).toHaveBeenCalledWith('/proc/2109/stat', 'utf8')
+    })
+
+    it('keeps a live signal probe when procfs cannot be read', () => {
+        platform('linux')
+        vi.spyOn(process, 'kill').mockReturnValue(true)
+        read.mockImplementation(() => { throw new Error('EACCES') })
+        expect(isProcessAlive(2109)).toBe(true)
+    })
+
     it('reads and normalizes boot identity', () => {
         platform('linux')
         read.mockReturnValue(`${bootId.toUpperCase()}\n`)

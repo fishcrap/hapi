@@ -6,9 +6,10 @@ import { tmpdir } from 'node:os';
 import { randomUUID, randomBytes, createHash } from 'node:crypto';
 import { configuration } from '@/configuration';
 import { bootstrapSession, bootstrapExistingSession, isPreSharedCodexRow } from '@/agent/sessionFactory';
-import { notifyRunnerSessionStarted } from '@/runner/controlClient';
+import { notifyRunnerSessionOwned, notifyRunnerSessionStarted } from '@/runner/controlClient';
 import { runGit } from '@/utils/git';
 import { getProcessStartMarker, killProcessByChildProcess } from '@/utils/process';
+import { configureCodexProxy } from '@/utils/agentProxyEnv';
 import { logger } from '@/ui/logger';
 import { CodexAppServerClient, isIndeterminateError } from '../codexAppServerClient';
 import { codexHome, saveRuntime, runtimeDirectory, runtimeAuthHash, findColdBinding, withThreadOwnership, type CodexRuntimeRecord } from './registry';
@@ -42,6 +43,10 @@ export async function runSharedRuntime(options: SharedLaunchOptions, onReady?: (
     abortSignal?.throwIfAborted();
     const command = resolveSharedCodex();
     const launch = sharedLaunchConfig(options, options.workingDirectory ?? process.cwd());
+    const env: NodeJS.ProcessEnv = { ...process.env };
+    configureCodexProxy(env, options.proxyPort);
+    // Every thread injects its own identity. A launch from another agent must not inherit that root's identity.
+    delete env.HAPI_SESSION_ID;
     const id = randomUUID();
     await mkdir(codexHome(), { recursive: true, mode: 0o700 });
     const home = await realpath(codexHome());
@@ -51,9 +56,7 @@ export async function runSharedRuntime(options: SharedLaunchOptions, onReady?: (
     const token = randomBytes(32).toString('hex');
     const upstream = process.platform === 'win32' ? `ws://127.0.0.1:${await freePort()}` : `unix://${join(sockets, 'engine.sock')}`;
     const upstreamToken = process.platform === 'win32' ? randomBytes(32).toString('hex') : undefined;
-    const env: NodeJS.ProcessEnv = { ...process.env, CODEX_HOME: home };
-    // Every thread injects its own identity. A launch from another agent must not inherit that root's identity.
-    delete env.HAPI_SESSION_ID;
+    env.CODEX_HOME = home;
     let server: ChildProcess | undefined;
     let gateway: Awaited<ReturnType<typeof startCodexGateway>> | undefined;
     let stopping = false;
@@ -225,6 +228,10 @@ export async function runSharedRuntime(options: SharedLaunchOptions, onReady?: (
         await control.request('thread/metadata/update', { threadId, gitInfo: gitInfo(string(record(response.thread).cwd) ?? root.bootstrap.workingDirectory) });
         assertRunning();
         roots.set(threadId, root);
+        if (root.bootstrap.startedBy === 'runner') {
+            await notifyRunnerSessionOwned(root.session.sessionId, root.bootstrap.metadata);
+        }
+        assertRunning();
         await root.bind(threadId, response, subscribe);
         // A thread this runtime created (thread/start) starts from zero
         // cumulative usage: seed before activate() opens the input gates, or
@@ -244,7 +251,11 @@ export async function runSharedRuntime(options: SharedLaunchOptions, onReady?: (
         // without the field strips hostStartMarker, and the runner ignores an
         // untracked runner-started webhook that cannot prove its process
         // generation. The marker therefore comes from the local bootstrap.
-        await notifyRunnerSessionStarted(root.session.sessionId, { ...(root.session.getMetadata() ?? root.bootstrap.metadata), hostStartMarker: root.bootstrap.metadata.hostStartMarker });
+        await notifyRunnerSessionStarted(root.session.sessionId, {
+            ...(root.session.getMetadata() ?? root.bootstrap.metadata),
+            hostPid: root.bootstrap.metadata.hostPid,
+            hostStartMarker: root.bootstrap.metadata.hostStartMarker
+        });
     };
     const create = (method: 'thread/start' | 'thread/fork', params: Record<string, unknown>, parent?: SharedCodexRoot, initialOptions?: SharedLaunchOptions): Promise<SharedCodexRoot> => operation(async () => {
         const root = await prepare(string(params.cwd) ?? launch.cwd, undefined, parent);
@@ -344,7 +355,8 @@ export async function runSharedRuntime(options: SharedLaunchOptions, onReady?: (
     startup = (async () => {
         if (abortSignal?.aborted) throw new Error('Codex startup canceled');
         assertRunning();
-        server = spawn(command.command, [...command.args, 'app-server', ...launch.serverArgs, '--listen', upstream,
+        // System proxy resolution would otherwise take precedence over the launch environment.
+        server = spawn(command.command, [...command.args, 'app-server', ...launch.serverArgs, '--disable', 'respect_system_proxy', '--listen', upstream,
             ...(upstreamToken ? ['--ws-auth', 'capability-token', '--ws-token-sha256', createHash('sha256').update(upstreamToken).digest('hex')] : [])],
             { cwd: launch.cwd, env, stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true });
         server.stderr?.on('data', data => logger.debug('[Codex shared] app-server', data.toString()));

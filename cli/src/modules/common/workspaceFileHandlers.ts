@@ -1,5 +1,7 @@
-import { readdir, realpath, stat } from 'node:fs/promises'
+import { constants } from 'node:fs'
+import { open, readdir, realpath, stat } from 'node:fs/promises'
 import { isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { WorkspaceFilePreviewRequestSchema } from '@hapi/protocol/apiTypes'
 import type {
     CommandResponse,
     DirectoryEntry,
@@ -7,6 +9,7 @@ import type {
     FileReadResponse,
     ListDirectoryResponse,
     StatFilesResponse,
+    WorkspaceFilePreviewResponse,
 } from '@hapi/protocol/apiTypes'
 import { RPC_METHODS } from '@hapi/protocol/rpcMethods'
 import type { RpcHandlerManager } from '@/api/rpc/RpcHandlerManager'
@@ -25,6 +28,7 @@ import { getErrorMessage, rpcError } from './rpcResponses'
 export type WorkspaceFilePathPolicy = {
     resolveForCheck: (path: string) => Promise<string>
     isWithinSpawnRoots: (path: string) => boolean
+    hasWorkspaceRoots: () => boolean
 }
 
 type WorkspaceReadFileRequest = {
@@ -75,6 +79,8 @@ const OUTSIDE_SESSION_WORKSPACE_ERROR = 'Path is outside the session workspace'
 const STAT_FILES_BATCH_SIZE = 16
 type StatFileEntry = NonNullable<StatFilesResponse['entries']>[number]
 export const MAX_WORKSPACE_FILE_BYTES = MAX_GENERATED_IMAGE_BYTES
+export const FILE_PREVIEW_PAGE_BYTES = 256 * 1024
+const MAX_WHOLE_FILE_PREVIEW_BYTES = 2 * 1024 * 1024
 
 function isWithinRoot(root: string, target: string): boolean {
     const child = relative(root, target)
@@ -133,6 +139,53 @@ async function resolveWorkspacePath(
     }
 
     return { cwd: cwd.cwd, path }
+}
+
+async function readFilePreview(
+    path: string,
+    requestedPage: number,
+    resolveAllowedPath: (path: string) => Promise<string>,
+): Promise<WorkspaceFilePreviewResponse> {
+    const flags = process.platform === 'win32'
+        ? 'r'
+        : constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0)
+    const handle = await open(path, flags)
+    try {
+        const info = await handle.stat()
+        if (!info.isFile()) throw new Error('Path is not a regular file')
+        const checked = await stat(await resolveAllowedPath(path))
+        if (info.dev !== checked.dev || info.ino !== checked.ino) {
+            throw new Error('File changed while opening')
+        }
+
+        const paged = info.size > MAX_WHOLE_FILE_PREVIEW_BYTES
+        const pageCount = paged ? Math.ceil(info.size / FILE_PREVIEW_PAGE_BYTES) : 1
+        const page = Math.min(requestedPage, pageCount - 1)
+        const offset = page * FILE_PREVIEW_PAGE_BYTES
+        const length = paged ? Math.min(FILE_PREVIEW_PAGE_BYTES, info.size - offset) : info.size
+        // The next page skips continuation bytes that belong to this page.
+        const readLength = Math.min(length + (paged ? 3 : 0), info.size - offset)
+        const bytes = Buffer.alloc(readLength)
+        for (let read = 0; read < readLength;) {
+            const { bytesRead } = await handle.read(bytes, read, readLength - read, offset + read)
+            if (bytesRead === 0) throw new Error('File changed while reading')
+            read += bytesRead
+        }
+        const isContinuation = (index: number) => index < readLength && (bytes[index]! & 0xc0) === 0x80
+        let start = 0
+        while (page > 0 && start < 3 && isContinuation(start)) start++
+        let end = length
+        while (isContinuation(end)) end++
+        return {
+            success: true,
+            size: info.size,
+            modified: info.mtimeMs,
+            content: bytes.subarray(start, end).toString('base64'),
+            ...(paged ? { pagination: { page, pageCount } } : {})
+        }
+    } finally {
+        await handle.close()
+    }
 }
 
 async function listDirectory(path: string): Promise<ListDirectoryResponse> {
@@ -241,6 +294,35 @@ export function registerWorkspaceFileHandlers(
                     reason: failure.reason,
                     ...(failure.size === undefined ? {} : { size: failure.size }),
                 })
+            }
+        },
+    )
+
+    rpcHandlerManager.registerHandler<unknown, WorkspaceFilePreviewResponse>(
+        RPC_METHODS.WorkspacePreviewFile,
+        async (data) => {
+            const parsed = WorkspaceFilePreviewRequestSchema.safeParse(data)
+            if (!parsed.success || !isAbsolute(parsed.data.path) || parsed.data.path.includes('\0')
+                || /^[\\/]{2}/.test(parsed.data.path)) {
+                return rpcError('An absolute file path is required')
+            }
+
+            const { cwd, path, page = 0 } = parsed.data
+            try {
+                const workspace = await resolveWorkspaceCwd(pathPolicy, cwd)
+                if ('error' in workspace) return rpcError(workspace.error)
+
+                const resolveAllowedPath = async (target: string) => {
+                    const resolved = await pathPolicy.resolveForCheck(target)
+                    if (!pathPolicy.isWithinSpawnRoots(resolved)
+                        || (!pathPolicy.hasWorkspaceRoots() && !isWithinRoot(workspace.cwd, resolved))) {
+                        throw new Error(OUTSIDE_WORKSPACE_ERROR)
+                    }
+                    return resolved
+                }
+                return await readFilePreview(await resolveAllowedPath(path), page, resolveAllowedPath)
+            } catch (error) {
+                return rpcError(getErrorMessage(error, 'Failed to read file'))
             }
         },
     )

@@ -8,6 +8,23 @@ Get notified when sessions need input, request permissions, fail, or complete â€
 
 Web Push needs no provider configuration: [install the PWA](./pwa.md) and allow notifications. The channels below are optional.
 
+## Web Push while HAPI is visible
+
+A visible web client receives an in-page toast for ready and permission
+notifications. Set `"webPushForeground": true` in the Hub's `settings.json` or
+start the Hub with `HAPI_WEB_PUSH_FOREGROUND=true` to also receive Web Push.
+The environment setting takes precedence. Native-delivery deduplication
+still applies.
+
+During an active Codex Goal, intermediate turns do not send ready
+notifications. Ready notifications resume when the Goal stops or finishes.
+Permission and input requests continue to notify during an active Goal.
+
+If notifications are already allowed and the browser has no Push subscription,
+an open page can display system notifications from live Hub events. This
+requires a service worker, Web Locks, and local storage. Web Push delivers
+notifications when the page is closed.
+
 ## Native app notifications
 
 See [Native apps](./native-apps.md) for install, pairing and platform requirements.
