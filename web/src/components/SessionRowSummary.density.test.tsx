@@ -34,6 +34,66 @@ function makeSummary(overrides: Partial<SessionSummary> = {}): SessionSummary {
 }
 
 describe('SessionRowSummary density', () => {
+    it('collapses the metadata line when a directory already supplies the project label', () => {
+        const row = (patch: Partial<SessionSummary>) => (
+            <I18nProvider>
+                <SessionRowSummary session={makeSummary(patch)} showPath={false} />
+            </I18nProvider>
+        )
+        const { container, rerender } = render(row({}))
+        const meta = () => container.querySelector('.session-row-meta')
+        expect(meta()).toBeNull()
+        rerender(row({ thinking: true }))
+        expect(screen.getByTestId('session-activity')).toBeInTheDocument()
+        expect(meta()).toBeNull()
+        rerender(row({ todoProgress: { completed: 1, total: 2 } }))
+        expect(meta()).toHaveTextContent('1/2')
+        rerender(row({ todoProgress: { completed: 2, total: 2 } }))
+        expect(meta()).toBeNull()
+    })
+
+    it('keeps explicit project and worktree labels when the full path is hidden', () => {
+        const session = makeSummary({
+            metadata: {
+                path: '/work/feature', flavor: 'codex', name: 'Review',
+                worktree: { basePath: '/work/hapi', branch: 'feature', name: 'feature' }
+            }
+        })
+        const { container, rerender } = render(
+            <I18nProvider>
+                <SessionRowSummary session={session} showPath={false} projectLabel="hapi" machineLabel="Mac" />
+            </I18nProvider>
+        )
+        expect(container.querySelector('.session-row-meta')).toHaveTextContent('hapi · Mac')
+        rerender(
+            <I18nProvider>
+                <SessionRowSummary session={session} showPath={false} />
+            </I18nProvider>
+        )
+        expect(container.querySelector('.session-row-meta')).toHaveTextContent('feature')
+    })
+
+    it('puts a standalone job and search match directly below the title', () => {
+        const now = Date.now()
+        const { container } = render(
+            <I18nProvider>
+                <SessionRowSummary
+                    session={makeSummary({
+                        attachedJob: {
+                            key: 'batch', label: 'Batch', status: 'running',
+                            heartbeatAt: now, startedAt: now, updatedAt: now
+                        }
+                    })}
+                    showPath={false}
+                    contentSnippet="search match"
+                />
+            </I18nProvider>
+        )
+        expect(container.querySelector('.session-row-meta')).toBeNull()
+        expect(screen.getByTestId('attached-job-progress-bar')).toBeInTheDocument()
+        expect(screen.getByText('search match')).toBeInTheDocument()
+    })
+
     it('gives the title the first line', () => {
         const { container } = render(
             <I18nProvider>

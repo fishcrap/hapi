@@ -277,6 +277,16 @@ export function SessionRowSummary(props: {
         : s.active && (s.pendingRequestsCount ?? 0) > 0
             ? (s.pendingRequestKinds?.length && !s.pendingRequestKinds.includes('permission') ? 'input' : 'permission')
             : null
+    const projectContext = projectLabel || machineLabel
+        ? [projectLabel, machineLabel].filter(Boolean).join(' · ')
+        : null
+    const contextLabel = projectContext ?? worktreeLabel ?? (showPath ? s.metadata?.path ?? s.id : null)
+    const contextTitle = projectContext ?? (worktreeLabel ? s.metadata?.worktree?.worktreePath : null) ?? s.metadata?.path
+    // The interactive PR chip is a sibling of the row button. Reserve its line
+    // even when the parent renders the chip and showPrChip is false.
+    const showMetadata = Boolean(
+        contextLabel || blockedLabel || requestKind || hasScheduleTooltip || todoProgress || primaryPrRef
+    )
     const combineKeyboardTooltips = Boolean(
         requestKind && urgentAttention && nestedTooltips && attentionId
         && hasScheduleTooltip && scheduleId
@@ -408,7 +418,7 @@ export function SessionRowSummary(props: {
                     Budget: SESSION_ROW_PARENT_AFFORDANCE_REM. Do not reserve
                     that width until the chip exists. Path/todos stay on the
                     second line; job meter and search excerpt render below. */}
-                <div
+                {showMetadata && <div
                     className="session-row-meta flex min-w-0 flex-nowrap items-center gap-x-1.5 text-xs"
                     data-parent-affordance-rem={SESSION_ROW_PARENT_AFFORDANCE_REM}
                 >
@@ -438,18 +448,9 @@ export function SessionRowSummary(props: {
                             {blockedLabel}
                         </span>
                     ) : null}
-                    {projectLabel || machineLabel ? (
-                        <div className="min-w-0 flex-1 truncate text-xs text-[var(--app-hint)]" title={[projectLabel, machineLabel].filter(Boolean).join(' · ')}>
-                            {[projectLabel, machineLabel].filter(Boolean).join(' · ')}
-                        </div>
-                    ) : showPath || worktreeLabel ? (
-                        <div
-                            className="min-w-0 flex-1 truncate text-xs text-[var(--app-hint)]"
-                            title={worktreeLabel
-                                ? s.metadata?.worktree?.worktreePath ?? s.metadata?.path
-                                : s.metadata?.path}
-                        >
-                            {worktreeLabel ?? s.metadata?.path ?? s.id}
+                    {contextLabel ? (
+                        <div className="min-w-0 flex-1 truncate text-xs text-[var(--app-hint)]" title={contextTitle}>
+                            {contextLabel}
                         </div>
                     ) : (
                         <div className="min-w-0 flex-1" />
@@ -562,7 +563,7 @@ export function SessionRowSummary(props: {
                             />
                         ) : null}
                     </div>
-                </div>
+                </div>}
                 {attachedJob && jobProgressLabel ? (
                     <div
                         className={`flex min-w-0 items-center gap-2 text-[11px] leading-none ${

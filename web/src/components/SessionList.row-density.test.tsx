@@ -134,6 +134,8 @@ describe('SessionList row density', () => {
         const wrap = await screen.findByTestId('session-pr-chip-wrap')
         const row = wrap.closest('.session-list-row')
         expect(row).toHaveAttribute('data-quick-action-count', '2')
+        // The interactive chip sits outside the button but needs its second line.
+        expect(row?.querySelector('.session-row-meta')).not.toBeNull()
         expect(wrap.style.paddingRight).toBe('')
         expect(wrap.style.paddingRight).not.toContain('session-row-action-span')
     })
