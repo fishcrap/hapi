@@ -175,6 +175,19 @@ describe('ping-peer --list --group', () => {
         expect(() => parsePingPeerArgs(['abc', 'hello', '--group'])).toThrow(PingPeerError)
     })
 
+    it('warns when an older hub cannot resolve the group after clear', async () => {
+        process.env.HAPI_SESSION_ID = 'leader-1111'
+        vi.spyOn(tokenInit, 'initializeToken').mockResolvedValue(undefined)
+        vi.spyOn(peerMessages, 'listPeerSessions').mockImplementation(async options => {
+            options?.onWarning?.('incomplete after /clear')
+            return []
+        })
+        vi.spyOn(console, 'log').mockImplementation(() => {})
+        const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+        await handlePingPeerCommand(['--list', '--group'])
+        expect(warn).toHaveBeenCalledWith('incomplete after /clear')
+    })
+
     it('forwards HAPI_SESSION_ID as groupLeaderId and renders [member]', async () => {
         process.env.HAPI_SESSION_ID = 'leader-1111'
         vi.spyOn(tokenInit, 'initializeToken').mockResolvedValue(undefined)

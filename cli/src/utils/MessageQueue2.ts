@@ -1,3 +1,4 @@
+import { PEER_MESSAGE_LOCAL_ID_PREFIX } from '@hapi/protocol';
 import { logger } from "@/ui/logger";
 
 /**
@@ -823,8 +824,10 @@ export class MessageQueue2<T> {
         let isolate = firstItem.isolate ?? false;
         const targetModeHash = firstItem.modeHash;
 
-        // If the first message requires isolation, only process it alone
-        if (firstItem.isolate) {
+        // This queue only retains local ids, so two peer prompts cannot be
+        // proven to share a caller. Keep each in its own native turn on retry too.
+        const separate = (item: QueueItem<T>) => item.isolate || item.localId?.startsWith(PEER_MESSAGE_LOCAL_ID_PREFIX);
+        if (separate(firstItem)) {
             const item = this.queue.shift()!;
             sameModeMessages.push(item.message);
             items.push({ message: item.message, localId: item.localId, internal: item.internal });
@@ -834,7 +837,7 @@ export class MessageQueue2<T> {
             // Collect all messages with the same mode until we hit an isolated message
             while (this.queue.length > 0 &&
                 this.queue[0].modeHash === targetModeHash &&
-                !this.queue[0].isolate) {
+                !separate(this.queue[0])) {
                 const item = this.queue.shift()!;
                 sameModeMessages.push(item.message);
                 items.push({ message: item.message, localId: item.localId, internal: item.internal });

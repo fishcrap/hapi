@@ -436,6 +436,27 @@ describe('GroupMemberWaitingNoticeService', () => {
         expect(h.attempts).toBe(1)
     })
 
+    it('finds an already consumed notice in the native history of a retired leader after restart', async () => {
+        const h = makeHarness({ delayMs: 0 })
+        h.addSession('current')
+        h.addSession('history')
+        h.addSession('another', { namespace: 'other' })
+        h.addSession('member', {
+            metadata: { groupLeaderId: 'current' },
+            agentState: { requests: { seen: { tool: 'Read', arguments: {} }, fresh: { tool: 'Edit', arguments: {} } } }
+        })
+        h.store.sessionRedirects.record('old', 'history', 'default', { messageTargetId: 'current' })
+        for (const [location, request] of [['history', 'seen'], ['another', 'fresh']]) {
+            const id = buildGroupMemberWaitingLocalId('member', request)
+            h.store.messages.addMessage(location, { role: 'user', content: { type: 'text', text: 'notice' } }, id)
+            h.store.messages.markMessagesInvoked(location, [id], h.now())
+        }
+        h.restart()
+        h.service.sweep()
+        await flush()
+        expect(h.sent.map(msg => msg.localId)).toEqual([buildGroupMemberWaitingLocalId('member', 'fresh')])
+    })
+
     it('deduplicates an inherited request after member id rotation and restart', async () => {
         const h = makeHarness({ delayMs: 0 })
         h.addSession('leader')

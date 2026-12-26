@@ -44,7 +44,7 @@ Source: `hub/src/web/routes/sessions.ts`; shapes `SessionSchema` (`shared/src/sc
 
 | Method & path | Request | Response |
 |---|---|---|
-| `GET /api/sessions` | Query: `limit?` (1–500), `order?=updatedAt`, `active?=true`, `groupLeaderId?` | `{sessions: (SessionSummary & {futureScheduledMessageCount, nextScheduledAt})[], serverTime: number}` — Hub epoch milliseconds at response time; use this clock to age job heartbeats. `active=true` and `groupLeaderId` filter before `limit` truncation. A group query includes members of earlier leader sessions after OpenCode `/clear` and reports the requested leader ID in their summaries. Group and peer discovery omit reserved OpenCode replacements until cleanup completes. |
+| `GET /api/sessions` | Query: `limit?` (1–500), `order?=updatedAt`, `active?=true`, `groupLeaderId?` | `{sessions: (SessionSummary & {futureScheduledMessageCount, nextScheduledAt})[], serverTime: number}` — Hub epoch milliseconds at response time; use this clock to age job heartbeats. `active=true` and `groupLeaderId` filter before `limit` truncation. Group queries also return `groupMembersResolved: true`. Group queries, `order=updatedAt` lists and metadata searches report the current leader ID after completed OpenCode `/clear` operations. Discovery omits pending and aborted replacements. |
 | `GET /api/sessions/content-search` | Query: `query`, `limit?` (1–100, default 50), repeated `sessionId?` to scope | `SessionContentSearchResponse` `{results: [{session: SessionSummary, match}], hasPotentiallyIncompleteResults}` — message-text search across sessions |
 | `POST /api/sessions/content-search` | `{query, limit?, sessionIds?: string[]}` | Same as `GET`; use for long `sessionIds` scopes (`413` above the body limit) |
 | `GET /api/sessions/:id/content-search` | Query: `query`, `limit?` (1–1000) | `SessionContentMatchesResponse` `{matches, total, hasPotentiallyIncompleteResults}` — matches inside one session; empty `query` returns no matches |
@@ -105,6 +105,8 @@ Source: `hub/src/web/routes/sessionReceipts.ts`; schemas `RegisterSessionReceipt
 | `POST /api/sessions/:id/receipts` | `{parentSessionId, taskLocalId, kind: 'turn_end'}` — `:id` is the session that was messaged, `parentSessionId` the one its reply is posted into, `taskLocalId` the message the receipt answers | `201 {receipt}` (`{id, childSessionId, parentSessionId, taskLocalId, kind, state, createdAt, deliveredAt}`); 404 `task_not_found` when the message is not in the session's transcript; 404 `parent_not_found` when the parent is not a session of the caller's namespace; 429 `too_many_pending_receipts` |
 
 Idempotent per (session, parent, message): a second registration returns the first receipt. Both sessions have to belong to the caller's namespace. When the session's turn ends, the hub posts its latest reply into the parent as a message whose `localId` is `hapi-receipt:<receipt id>`. A task and its corrections in one turn keep separate receipt records but share one delivery ID for the same logical parent, including when the turn ends without text. The Hub returns `409 parent_mismatch` if the requested parent differs from the peer caller recorded on the message.
+
+An old caller ID in a receipt request follows its logical successor after `/clear` and native session deduplication. Ordinary history links continue to resolve to the native transcript. A Runner acknowledgment covering multiple callers in one batch produces a notice for each waiting caller without quoting the shared answer.
 
 ### Portable conversation branches
 
@@ -433,9 +435,9 @@ order `name`, `summary`, `promptTitle`, then the path fallback. Because
 `promptTitle` is separate from `summary`, it never blocks generated or native titles.
 
 `metadata.groupLeaderId` is an optional, Hub-owned session id carried on both
-the session and its list summary. It is set once, when the session is created
-through `POST /api/machines/:id/spawn` with a `parentSessionId`, and agent
-metadata writes cannot set or clear it. The session it names is the leader of
+the session and its list summary. The Hub assigns it when the session is created
+through `POST /api/machines/:id/spawn` with a `parentSessionId` and can transfer
+membership on merge. Agent metadata writes cannot set or clear it. The session it names is the leader of
 a two-level group and never has a `groupLeaderId` of its own. Clients may nest
 members under the leader; a client that ignores the field lists them as
 ordinary sessions. The leader can be deleted, so the id may not resolve.

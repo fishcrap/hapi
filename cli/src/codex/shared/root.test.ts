@@ -3,7 +3,7 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { ApiSessionClient } from '@/api/apiSession';
-import type { AgentState, Metadata } from '@/api/types';
+import { UserMessageSchema, type AgentState, type Metadata } from '@/api/types';
 import type { SessionBootstrapResult } from '@/agent/sessionFactory';
 import { registerSkillsHandlers } from '@/modules/common/handlers/skills';
 import * as skills from '@/modules/common/skills';
@@ -136,7 +136,10 @@ async function fixture(opts?: { hubArchived?: boolean; end?: RootHost['end']; cr
 session, root, native, rpc, send, events, consumed, uncertain, sessionReady,
         ledger: async () => JSON.parse(await readFile(join(directory, 'sid.queue.json'), 'utf8')),
         retry: (id: string) => retryMessage?.(id),
-        submit: (text: string, id: string) => userMessage?.({ role: 'user', content: { type: 'text', text } }, id), metadata: () => metadata, state: () => state, updateState,
+        submit: (text: string, id: string, peerCallerSessionId?: string) => userMessage?.(UserMessageSchema.parse({
+            role: 'user', content: { type: 'text', text }, meta: { peerCallerSessionId }
+        }), id),
+        metadata: () => metadata, state: () => state, updateState,
         drain: () => (root as unknown as { notifications: Promise<void> }).notifications,
         reconnect: () => reconnect?.(),
         emitHubArchived: () => { for (const listener of hubArchivedListeners) listener(); },
@@ -1220,6 +1223,26 @@ describe('shared root Abort retains the native queue (control: no drain/resume p
     });
 });
 
+
+describe('peer batch ownership', () => {
+    it('batches only adjacent prompts from the same known caller, preserving legacy and human boundaries', async () => {
+        const f = await fixture();
+        await f.root.activate();
+        f.submit('A', 'ping-peer-a', 'leader-a');
+        f.submit('A2', 'ping-peer-a2', 'leader-a');
+        f.submit('B', 'ping-peer-b', 'leader-b');
+        f.submit('human', 'web');
+        f.submit('legacy', 'ping-peer-legacy');
+        f.submit('unknown', 'ping-peer-unknown');
+        await vi.waitFor(() => expect(f.native.queue.map(entry => entry.input)).toEqual([
+            [{ type: 'text', text: 'A' }, { type: 'text', text: 'A2' }],
+            [{ type: 'text', text: 'B' }],
+            [{ type: 'text', text: 'human' }],
+            [{ type: 'text', text: 'legacy' }],
+            [{ type: 'text', text: 'unknown' }]
+        ]));
+    });
+});
 
 describe('batch history fork boundaries', () => {
     it.each([1, 2])('forks at the first original member of a %i-member accepted batch', async count => {

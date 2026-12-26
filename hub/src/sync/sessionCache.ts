@@ -6,6 +6,7 @@ import { AgentStateSchema, ExternalRefsSchema, MetadataSchema, SessionPatchSchem
 import type { BackgroundTask, CodexCollaborationMode, CopilotAgentMode, ExternalRef, PermissionMode, Session, SessionPatch } from '@hapi/protocol/types'
 import type { SessionTurnEndReason, SessionTurnTrigger, Store, StoredMessage, StoredSession } from '../store'
 import type { TransferSessionJobsResult } from '../store/sessionJobs'
+import { clearInProgress } from '../store/messageTarget'
 import { clampAliveTime } from './aliveTime'
 import { EventPublisher } from './eventPublisher'
 import { extractTodoWriteTodosFromMessageContent, TodosSchema } from './todos'
@@ -378,13 +379,16 @@ export class SessionCache {
      */
     resolveSessionAccessFollowingRedirects(
         sessionId: string,
-        namespace: string
+        namespace: string,
+        targetKind: 'history' | 'messages' = 'history'
     ): { ok: true; sessionId: string; session: Session } | { ok: false; reason: 'not-found' | 'access-denied' } {
         const direct = this.resolveSessionAccess(sessionId, namespace)
         if (direct.ok || direct.reason === 'access-denied') {
             return direct
         }
-        const redirectedId = this.store.sessionRedirects.resolve(sessionId, namespace)
+        const redirectedId = targetKind === 'messages'
+            ? this.store.sessionRedirects.resolveForMessages(sessionId, namespace)
+            : this.store.sessionRedirects.resolve(sessionId, namespace)
         if (!redirectedId || redirectedId === sessionId) {
             return direct
         }
@@ -2914,6 +2918,12 @@ export class SessionCache {
 
         const oldParsedMetadata = MetadataSchema.safeParse(oldStored.metadata)
         const newParsedMetadata = MetadataSchema.safeParse(newStored.metadata)
+        // The source owns the durable clear operation and the replacement
+        // owns its provisional queue. Neither can be retired until commit or
+        // abort. A missed heartbeat alone does not prove native cleanup.
+        for (const [id, parsed] of [[oldSessionId, oldParsedMetadata], [newSessionId, newParsedMetadata]] as const) {
+            if (parsed.success && this.clearBlocksMerge(id, parsed.data)) return
+        }
         const sourceDshIdentity = oldParsedMetadata.success ? resolveConfirmedDshIdentity(oldParsedMetadata.data) : null
         const targetDshIdentity = newParsedMetadata.success ? resolveConfirmedDshIdentity(newParsedMetadata.data) : null
         const dshMergeGuard: SessionMergeGuard | null = sourceDshIdentity && targetDshIdentity
@@ -3038,7 +3048,7 @@ export class SessionCache {
                     // Write the redirect before the row disappears so a concurrent
                     // lookup of the old id never observes "neither row nor redirect".
                     const parentTargetId = this.groupSuccessor(oldSessionId, newSessionId)
-                    this.store.sessionRedirects.record(oldSessionId, newSessionId, namespace)
+                    this.store.sessionRedirects.record(oldSessionId, newSessionId, namespace, { messageTargetId: parentTargetId })
                     const deleted = this.store.sessions.deleteSession(oldSessionId, namespace)
                     if (!deleted) {
                         throw new Error('Failed to delete old session during merge')
@@ -3358,7 +3368,7 @@ export class SessionCache {
             // Write the redirect before the row disappears so a concurrent
             // lookup of the old id never observes "neither row nor redirect".
             const parentTargetId = this.groupSuccessor(oldSessionId, newSessionId)
-            this.store.sessionRedirects.record(oldSessionId, newSessionId, namespace)
+            this.store.sessionRedirects.record(oldSessionId, newSessionId, namespace, { messageTargetId: parentTargetId })
             const deleted = this.store.sessions.deleteSession(oldSessionId, namespace)
             if (!deleted) {
                 throw new Error('Failed to delete old session during merge')
@@ -3506,16 +3516,16 @@ export class SessionCache {
             )
         }
 
-        // Merge agentState: union requests/completedRequests from both sessions so pending
-        // approvals on inactive duplicates are not lost. Active duplicates keep their
-        // own agentState because permission approve/deny RPCs are routed by session id.
+        // Deleting the source retires its permission RPCs, even when the
+        // replacement has not sent its first heartbeat. A history-only
+        // merge leaves the source and its request ownership intact.
         // Read the latest target state right before writing to avoid overwriting live updates.
         const fromMerge = { footer: false, requestIds: new Set<string>() }
         if ((options.mergeAgentState ?? true) && oldStored.agentState !== null) {
             for (let attempt = 0; attempt < 2; attempt += 1) {
                 const latest = this.store.sessions.getSessionByNamespace(newSessionId, namespace)
                 if (!latest) break
-                const mergedAgentState = this.mergeAgentState(oldStored.agentState, latest.agentState)
+                const mergedAgentState = this.mergeAgentState(oldStored.agentState, latest.agentState, options.deleteOldSession)
                 if (mergedAgentState === null || mergedAgentState === latest.agentState) break
                 const result = this.store.sessions.updateSessionAgentState(
                     newSessionId,
@@ -3523,7 +3533,7 @@ export class SessionCache {
                     latest.agentStateVersion,
                     namespace
                 )
-                if (result.result === 'success') {
+                if (result.result === 'success' && !options.deleteOldSession) {
                     const sourceState = AgentStateSchema.safeParse(oldStored.agentState)
                     const targetState = AgentStateSchema.safeParse(latest.agentState)
                     const targetRequests = (targetState.success ? targetState.data.requests : null) ?? {}
@@ -3645,6 +3655,11 @@ export class SessionCache {
      * live cache: a reopen on either retained socket replaces its identity in
      * place while the merge waits on disk I/O.
      */
+    private clearBlocksMerge(id: string, metadata: NonNullable<Session['metadata']>): boolean {
+        return clearInProgress({ metadata })
+            || (metadata.flavor === 'opencode' && this.store.isOpenCodeClearDeliveryGated(id))
+    }
+
     private mergeGuardStillHolds(
         guard: SessionMergeGuard,
         oldSessionId: string,
@@ -3653,6 +3668,7 @@ export class SessionCache {
         const liveSource = this.sessions.get(oldSessionId)
         const liveTarget = this.sessions.get(newSessionId)
         if (!liveSource?.metadata || !liveTarget?.metadata) return false
+        if (this.clearBlocksMerge(oldSessionId, liveSource.metadata) || this.clearBlocksMerge(newSessionId, liveTarget.metadata)) return false
         if (!guard.matchesIdentity(liveSource.metadata)) return false
         if (!guard.matchesIdentity(liveTarget.metadata)) return false
         if (liveSource.active !== guard.sourceWasActive) return false
@@ -4325,22 +4341,39 @@ export class SessionCache {
         session.metadataVersion = result.version
     }
 
-    private mergeAgentState(oldState: unknown | null, newState: unknown | null): unknown | null {
+    private mergeAgentState(oldState: unknown | null, newState: unknown | null, sourceRetired: boolean): unknown | null {
         if (oldState === null) return newState
-        if (newState === null) return oldState
+        if (newState === null && !sourceRetired) return oldState
 
         const oldObj = oldState as Record<string, unknown>
-        const newObj = newState as Record<string, unknown>
+        const newObj = (newState ?? {}) as Record<string, unknown>
 
         const completedRequests = {
             ...((oldObj.completedRequests as Record<string, unknown> | undefined) ?? {}),
             ...((newObj.completedRequests as Record<string, unknown> | undefined) ?? {})
         }
+        if (sourceRetired) {
+            const targetRequests = (newObj.requests ?? {}) as Record<string, unknown>
+            const targetCompleted = (newObj.completedRequests ?? {}) as Record<string, unknown>
+            // Never hide a live request behind an older process's reused id.
+            for (const id of Object.keys(targetRequests)) {
+                if (!Object.hasOwn(targetCompleted, id)) delete completedRequests[id]
+            }
+            const source = AgentStateSchema.safeParse(oldState)
+            const completedAt = Date.now()
+            for (const [id, request] of Object.entries(source.success ? source.data.requests ?? {} : {})) {
+                if (Object.hasOwn(targetRequests, id) || Object.hasOwn(completedRequests, id)) continue
+                completedRequests[id] = {
+                    ...request, completedAt, status: 'canceled', decision: 'abort',
+                    reason: 'The agent process that asked this has stopped'
+                }
+            }
+        }
         // Filter out requests that are already completed to avoid resurrecting them as pending
         const completedIds = new Set(Object.keys(completedRequests))
         const requests = Object.fromEntries(
             Object.entries({
-                ...((oldObj.requests as Record<string, unknown> | undefined) ?? {}),
+                ...(sourceRetired ? {} : (oldObj.requests as Record<string, unknown> | undefined) ?? {}),
                 ...((newObj.requests as Record<string, unknown> | undefined) ?? {})
             }).filter(([id]) => !completedIds.has(id))
         )

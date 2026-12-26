@@ -24,6 +24,15 @@ export type SessionReceiptKind = z.infer<typeof SessionReceiptKindSchema>
 export const SessionReceiptStateSchema = z.enum(['pending', 'delivering', 'delivered', 'failed', 'expired'])
 export type SessionReceiptState = z.infer<typeof SessionReceiptStateSchema>
 
+/** Peer prompts are replayable until an actual runner acknowledgement. */
+export const PEER_MESSAGE_LOCAL_ID_PREFIX = 'ping-peer-'
+
+/** Anonymous peer prompts cannot safely share a reply, even with one another. */
+export function peerBatchOwner(localId: string | undefined, callerId?: string): string | null {
+    if (callerId) return 'caller:' + callerId
+    return localId?.startsWith(PEER_MESSAGE_LOCAL_ID_PREFIX) ? 'message:' + localId : null
+}
+
 /** localId prefix of the message a receipt posts into the parent session. */
 export const SESSION_RECEIPT_MESSAGE_LOCAL_ID_PREFIX = 'hapi-receipt:'
 
@@ -80,7 +89,7 @@ export function fenceQuotedText(text: string, marker: string = '>'): string {
 
 export type SessionReceiptOutcome =
     | { type: 'replied'; text: string }
-    | { type: 'no-reply' }
+    | { type: 'no-reply'; reason?: 'mixed-batch' }
     | { type: 'canceled' }
     | { type: 'died'; reason: string }
 
@@ -101,6 +110,9 @@ export function formatSessionReceiptMessage(options: {
                 + fenceQuotedText(quote)
         }
         case 'no-reply':
+            if (options.outcome.reason === 'mixed-batch') {
+                return `[hapi receipt] Worker ${link} received tasks from different callers in one batch. The shared answer was withheld. Check the worker with inspect_peer.`
+            }
             return `[hapi receipt] Worker ${link} stopped without replying. Check it with inspect_peer.`
         case 'canceled':
             return `[hapi receipt] The task sent to worker ${link} was canceled before it ran.`

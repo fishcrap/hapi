@@ -11,7 +11,7 @@ import { listSlashCommands } from '@/modules/common/slashCommands';
 import { listSkills, type ListSkillsResponse } from '@/modules/common/skills';
 import { normalizeCodexModel } from '@/modules/common/codexModels';
 import { formatMessageWithAttachments } from '@/utils/attachmentFormatter';
-import { withNativeSessionId } from '@hapi/protocol';
+import { peerBatchOwner, withNativeSessionId } from '@hapi/protocol';
 import { RPC_METHODS } from '@hapi/protocol/rpcMethods';
 import { ImplementCodexPlanRequestSchema, type ImplementCodexPlanResult } from '@hapi/protocol/apiTypes';
 import { CodexAppServerClient, isIndeterminateError } from '../codexAppServerClient';
@@ -168,6 +168,7 @@ export class SharedCodexRoot {
                 // across the configuration change.
                 const batchKey = JSON.stringify({
                     ...this.settings,
+                    peerOwner: peerBatchOwner(id, message.meta?.peerCallerSessionId),
                     fallbackModel: message.meta?.fallbackModel ?? null,
                     customSystemPrompt: message.meta?.customSystemPrompt ?? null,
                     appendSystemPrompt: message.meta?.appendSystemPrompt ?? null,

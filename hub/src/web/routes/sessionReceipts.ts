@@ -27,7 +27,7 @@ export function createSessionReceiptRoutes(getSyncEngine: () => SyncEngine | nul
         }
         // The reply is posted into the parent, which wakes it: it has to be
         // a session of this namespace, not merely one that exists.
-        const parent = ready.resolveSessionAccess(parsed.data.parentSessionId, c.get('namespace'))
+        const parent = ready.resolveSessionAccess(parsed.data.parentSessionId, c.get('namespace'), { followRedirects: 'messages' })
         if (!parent.ok) {
             return c.json({ error: 'Session not found', code: 'parent_not_found' }, 404)
         }

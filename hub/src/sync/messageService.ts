@@ -11,7 +11,7 @@ import {
     isRedundantGoalStatusEventContent,
     unwrapRoleWrappedRecordEnvelope
 } from '@hapi/protocol/messages'
-import { AGENT_MESSAGE_PAYLOAD_TYPE, isObject, isSessionReceiptMessageLocalId } from '@hapi/protocol'
+import { AGENT_MESSAGE_PAYLOAD_TYPE, PEER_MESSAGE_LOCAL_ID_PREFIX, isObject, isSessionReceiptMessageLocalId } from '@hapi/protocol'
 import type {
     MessageContextResponse,
     MessageDeliveryMode,
@@ -42,7 +42,7 @@ const TOOL_CALL_TARGET_PREFIX = 'tool-call:'
  * timestamps reflect real runtime consumption and unconsumed rows remain
  * replayable. Shared with the CLI sender.
  */
-export const PEER_MESSAGE_LOCAL_ID_PREFIX = 'ping-peer-'
+export { PEER_MESSAGE_LOCAL_ID_PREFIX }
 
 function messagePosition(message: StoredMessageForDelivery): MessagePosition {
     return {

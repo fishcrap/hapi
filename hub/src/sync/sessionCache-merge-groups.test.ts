@@ -40,6 +40,35 @@ describe('mergeSessions keeps session groups together', () => {
         expect(cache.getSession(worker.id)?.metadata?.groupLeaderId).toBe(current.id)
         expect(store.sessionReceipts.get(receipt.id)?.parentSessionId).toBe(current.id)
         expect(store.sessionRedirects.resolve(old.id, 'default')).toBe(survivor.id)
+        expect(cache.resolveSessionAccessFollowingRedirects(old.id, 'default')).toMatchObject({ ok: true, sessionId: survivor.id })
+        expect(cache.resolveSessionAccessFollowingRedirects(old.id, 'default', 'messages')).toMatchObject({ ok: true, sessionId: current.id })
+    })
+
+    it('keeps the complete clear chain when the middle row and then both destinations rotate', async () => {
+        const { store, cache, make, leaderOf } = setup()
+        const latest = make('latest')
+        const cleared = (tag: string, successor: string) => cache.getOrCreateSession(tag, {
+            path: '/tmp/project', host: 'localhost', flavor: 'opencode', supersededBySessionId: successor
+        }, null, 'default')
+        const middle = cleared('middle', latest.id)
+        const first = cleared('first', middle.id)
+        const worker = make('worker', middle.id)
+        const survivor = make('native-history')
+        const newer = make('new-history')
+        const current = make('new-leader')
+        store.sessionRedirects.record('former-middle', middle.id, 'default')
+        await cache.mergeSessions(middle.id, survivor.id, 'default')
+        expect(store.getMessageTargetChain(first.id)?.map(row => row.id)).toEqual([first.id, latest.id])
+        expect(leaderOf(worker.id)).toBe(latest.id)
+        await cache.mergeSessions(survivor.id, newer.id, 'default')
+        await cache.mergeSessions(latest.id, current.id, 'default')
+        for (const id of [middle.id, 'former-middle']) {
+            expect(store.sessionRedirects.resolve(id, 'default')).toBe(newer.id)
+            expect(store.sessionRedirects.resolveForMessages(id, 'default')).toBe(current.id)
+            expect(store.sessionRedirects.resolveForMessages(id, 'other')).toBeNull()
+        }
+        expect(store.addMessageForCurrentSession(first.id, { role: 'user' }, 'notice').sessionId).toBe(current.id)
+        expect(leaderOf(worker.id)).toBe(current.id)
     })
 
     it('keeps a replaced member in its group', async () => {
@@ -80,6 +109,32 @@ describe('mergeSessions keeps session groups together', () => {
 
         expect(leaderOf(heir.id)).toBeUndefined()
         expect(leaderOf(sibling.id)).toBe(heir.id)
+    })
+
+    it.each([false, true])('does not offer the retired worker’s permissions to a live runner (new request: %s)', async live => {
+        const { cache, make, store } = setup()
+        const leader = make('leader')
+        const metadata = { path: '/tmp/project', host: 'localhost', machineId: 'm1', flavor: 'codex', codexSessionId: 'shared' }
+        const pending = { tool: 'Bash', arguments: {}, createdAt: 10 }
+        const old = cache.getOrCreateSession('old', { ...metadata, groupLeaderId: leader.id }, {
+            requests: { stale: pending, reused: pending },
+            completedRequests: { history: { ...pending, status: 'approved' } }
+        }, 'default')
+        const current = cache.getOrCreateSession('current', metadata, live ? {
+            requests: { reused: { ...pending, createdAt: 20 } }
+        } : null, 'default')
+        cache.getSession(current.id)!.active = true
+        await cache.deduplicateByAgentSessionId(current.id)
+        expect(cache.getSession(old.id)).toBeUndefined()
+        const state = cache.getSession(current.id)?.agentState
+        expect(Object.keys(state?.requests ?? {})).toEqual(live ? ['reused'] : [])
+        expect(state?.completedRequests?.stale).toMatchObject({ status: 'canceled', decision: 'abort' })
+        expect(state?.completedRequests?.history?.status).toBe('approved')
+        if (live) {
+            expect(state?.requests?.reused?.createdAt).toBe(20)
+            expect(state?.completedRequests?.reused).toBeUndefined()
+        }
+        expect(store.sessions.getSession(current.id)?.agentState).toMatchObject({ requests: state?.requests })
     })
 
     it('leaves the groups alone when the source row is kept', async () => {

@@ -73,6 +73,7 @@ export type {
 
 export const MessageMetaSchema = z.object({
     sentFrom: z.string().optional(),
+    peerCallerSessionId: z.string().optional(),
     // Shared Codex queue mirrors are replayable input, not transcript echoes.
     isNativeQueuedMessage: z.boolean().optional(),
     // Claude jsonl echoes the remote (web/telegram) prompt as a second user row.

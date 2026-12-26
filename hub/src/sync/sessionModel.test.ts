@@ -4832,7 +4832,7 @@ describe('session model', () => {
             expect(remaining).toHaveLength(1)
         })
 
-        it('deep-merges agentState and filters completed requests', async () => {
+        it.each(['dedup', 'history'])('merges agentState according to request ownership during %s', async mode => {
             const store = new Store(':memory:')
             const events: SyncEvent[] = []
             const cache = new SessionCache(store, createPublisher(events))
@@ -4863,19 +4863,24 @@ describe('session model', () => {
                 'default'
             )
 
-            await cache.deduplicateByAgentSessionId(s2.id)
+            if (mode === 'history') await cache.mergeSessionHistory(s1.id, s2.id, 'default')
+            else await cache.deduplicateByAgentSessionId(s2.id)
 
-            const session = cache.getSession(s2.id)
-            expect(session).toBeDefined()
-            const state = session!.agentState!
-
-            // req-1 was completed in s2 — should NOT appear in requests
+            const state = cache.getSession(s2.id)!.agentState!
             expect(state.requests?.['req-1']).toBeUndefined()
-            // req-2 and req-3 are still pending
-            expect(state.requests?.['req-2']).toBeDefined()
+            expect(state.completedRequests?.['req-1']?.status).toBe('approved')
             expect(state.requests?.['req-3']).toBeDefined()
-            // completedRequests has req-1
-            expect(state.completedRequests?.['req-1']).toBeDefined()
+            if (mode === 'history') {
+                expect(state.requests?.['req-2']).toBeDefined()
+            } else {
+                // Dedup can finish before the first heartbeat. The old
+                // process's pending RPC must not appear when the new one joins.
+                cache.handleSessionAlive({ sid: s2.id, time: Date.now(), thinking: false })
+                const active = cache.getSession(s2.id)!.agentState!
+                expect(active.requests?.['req-2']).toBeUndefined()
+                expect(active.completedRequests?.['req-2']?.status).toBe('canceled')
+                expect(active.requests?.['req-3']).toBeDefined()
+            }
         })
 
         it('merges gemini id duplicates across machines', async () => {

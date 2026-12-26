@@ -63,7 +63,7 @@ Agents are told to wake a peer only when you asked for it or the handed-off work
 
 Pass `waitForReply: true` to `ping_peer` or `spawn_peer` and the calling agent can end its turn. When the peer's turn ends, HAPI posts the peer's latest reply back into the calling session as a new message, which starts the caller's next turn:
 
-- If the peer took further messages before finishing, the reply to your task and the peer's latest reply are both included.
+- If you send a correction before the peer finishes, the caller can receive both the original and updated replies. Another peer's message ends your watch.
 - If the task is canceled before it runs, or the peer stops without replying, the caller is told so.
 - HAPI stops waiting after 6 hours and tells the caller to check the peer with `inspect_peer`.
 - If the caller is busy in another turn, the reply follows the hub's [follow-up default](./composer.md#sending-while-the-agent-is-working): steered into that turn, or queued until it ends.
@@ -79,6 +79,7 @@ Pass `replyVia: 'hub'` to `ping_peer` or `spawn_peer` (shell: `--receipt hub`) a
 - The wait is kept by the hub, so the calling session's process can exit, the runner can restart and the hub can restart, and the reply still arrives. It works for a peer of any agent, Pi included: the hub does not depend on the peer's launcher reporting the end of a turn.
 - When one caller requests receipts for a task and a correction in the same turn, the Hub posts their shared answer once. This includes turns that finish without text and background results that arrive later. The Hub records the caller when it accepts a peer message. An instruction from another peer ends the earlier watch even if the new sender skips receipt registration.
 - The reply is posted once, into the session named by `HAPI_SESSION_ID`, and it wakes that session if it is not running. If the hub cannot wake it, the reply waits for the machine to come back.
+- Shared Codex keeps queued requests from different callers in separate turns. If one caller's prompts run as a single batch, the Hub posts their shared reply once. When an older Runner acknowledges requests from multiple callers as a single batch, the Hub tells each waiting caller that it withheld the shared answer. Use `inspect_peer` to check the worker before retrying.
 - If the peer later starts another turn on its own (for example, a background job it was waiting on finished) and ends it with a different reply before anyone sends it a new message, the hub posts that reply as a follow-up. A follow-up goes out only when the peer marks the end of its turn, and only while the calling session is still running; it does not wake it.
 - A session can have at most 50 replies waiting at the same time; one more is refused.
 - The hub reports the peer as having stopped without a reply only on evidence: the peer saying its turn or its session ended, or the peer being gone for a good while after taking the message. A peer that is merely quiet is given time.
@@ -112,9 +113,11 @@ A session and the sessions it spawns form a group: the spawning session is the l
 
 The web and iOS session lists show members under their leader. See [Session list → Session groups](./session-list.md#session-groups).
 
-Resuming a session can give it a new session id. The group follows: a resumed member stays in its group, and the members of a resumed leader stay with it.
+Resuming a session can change its ID. The group follows the resumed member or leader. After OpenCode `/clear`, group listings and receipts follow the replacement leader, even if the old native history later moves to another session. Reserved replacements become available for discovery and manual resume once the clear completes. An aborted replacement stays unavailable.
 
-After an active member has waited a minute for permission, a plan review or an answer, the Hub posts a `[hapi notice]` to the leader, waking it if necessary. Set `HAPI_MEMBER_WAITING_NOTICE_DELAY_MS` on the Hub to adjust the delay (default 60000 ms, checked about every five seconds). Asynchronous questions that let the agent continue working do not trigger a notice. The leader can check the request ID with `inspect_peer`. The user answers in the member session. If the leader disconnects before reading a queued notice, the Hub retries waking it without creating a duplicate. A member that changes ID during a merge keeps the original notice for an inherited request. `inspect_peer` can follow its old full ID to the current session. OpenCode replacements become available for discovery and manual resume once `/clear` completes.
+Use `hapi ping-peer --list --group --all` or `list_peers({groupOnly: true, includeInactive: true})` to include inactive members. If the command warns that your Hub cannot confirm group membership after `/clear`, upgrade the Hub before relying on the list. Earlier versions can omit members or include unused replacements.
+
+After an active member has waited a minute for permission, a plan review or an answer, the Hub posts a `[hapi notice]` to the leader, waking it if necessary. Set `HAPI_MEMBER_WAITING_NOTICE_DELAY_MS` on the Hub to adjust the delay (default 60000 ms, checked about every five seconds). Asynchronous questions that let the agent continue working do not trigger a notice. The leader can check the request ID with `inspect_peer`. The user answers in the member session. If the leader disconnects before reading a queued notice, the Hub retries waking it without creating a duplicate. The Hub checks the previous leader's history before repeating a notice after a restart. When a merge retires a member session, requests that belonged only to that process are marked canceled. The replacement's own requests stay actionable. `inspect_peer` can follow a member's old full ID to the current session.
 
 HAPI records the leader when the session is created, so sessions spawned before this feature, and sessions spawned by a `hapi spawn-peer` run outside a session, are not grouped.
 

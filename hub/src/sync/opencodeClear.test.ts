@@ -85,6 +85,63 @@ describe('SyncEngine.clearOpenCodeSession', () => {
         } finally { engine.stop() }
     })
 
+    it.each(['resume', 'reopen'] as const)('keeps abandoned targets unavailable to %s after a new reservation', async action => {
+        const { engine, store } = createEngine()
+        try {
+            const source = engine.getOrCreateSession('repeated-clear', {
+                path: '/tmp/project', host: 'host', machineId: 'machine-1', flavor: 'opencode', startedBy: 'runner'
+            }, null, 'default')
+            engine.handleSessionAlive({ sid: source.id, time: Date.now() })
+            const first = engine.reserveOpenCodeClearSession(source.id, 'default')
+            if (first.type !== 'success') throw new Error('reservation failed')
+            expect(engine.abortOpenCodeClearSession(source.id, 'default', first.sessionId).type).toBe('success')
+            const second = engine.reserveOpenCodeClearSession(source.id, 'default')
+            if (second.type !== 'success') throw new Error('retry failed')
+            const spawn = mock(async () => ({ type: 'success' as const, sessionId: first.sessionId }))
+            setSpawn(engine, spawn)
+            const result = action === 'resume'
+                ? await engine.resumeSession(first.sessionId, 'default')
+                : await engine.reopenSession(first.sessionId, 'default')
+            expect(result).toMatchObject({ type: 'error', code: 'resume_unavailable' })
+            expect(spawn).not.toHaveBeenCalled()
+            expect(store.isOpenCodeClearDeliveryGated(first.sessionId)).toBe(true)
+            expect(engine.getSessionByNamespace(first.sessionId, 'default')?.metadata?.opencodeClearAborted).toBe(true)
+        } finally { engine.stop() }
+    })
+
+    it('keeps a reserved notice reachable when the original leader misses a heartbeat and native dedup runs', async () => {
+        const { engine, store } = createEngine()
+        try {
+            const metadata = {
+                path: '/tmp/project', host: 'host', machineId: 'machine-1', flavor: 'opencode',
+                startedBy: 'runner', opencodeSessionId: 'same-native'
+            }
+            const original = engine.getOrCreateSession('original', metadata, null, 'default')
+            const member = engine.getOrCreateSession('member', {
+                path: '/tmp/project', host: 'host', groupLeaderId: original.id
+            }, null, 'default')
+            const cache = (engine as unknown as { sessionCache: import('./sessionCache').SessionCache }).sessionCache
+            engine.handleSessionAlive({ sid: original.id, time: Date.now() })
+            const reservation = engine.reserveOpenCodeClearSession(original.id, 'default')
+            if (reservation.type !== 'success') throw new Error('reservation failed')
+            const id = 'hapi-member-waiting:' + member.id + ':request'
+            await engine.sendMessage(original.id, { text: 'waiting', localId: id, sentFrom: 'hapi-system' })
+            await engine.sendMessage(original.id, { text: 'human', localId: 'web-1' })
+            cache.getSession(original.id)!.active = false
+            const next = engine.getOrCreateSession('new-native', metadata, null, 'default')
+            cache.getSession(next.id)!.active = true
+            await cache.deduplicateByAgentSessionId(next.id)
+            expect(cache.getSession(original.id)?.metadata?.opencodeClearOperation?.state).toBe('reserved')
+            expect(store.isOpenCodeClearDeliveryGated(reservation.sessionId)).toBe(true)
+            expect(store.messages.lookupQueuedMessage(reservation.sessionId, id).status).toBe('queued')
+            expect(engine.abortOpenCodeClearSession(original.id, 'default', reservation.sessionId).type).toBe('success')
+            await cache.deduplicateByAgentSessionId(next.id)
+            expect(cache.getSession(member.id)?.metadata?.groupLeaderId).toBe(next.id)
+            expect(store.messages.getAllMessages(next.id).map(row => row.localId)).toEqual([id, 'web-1'])
+            expect(store.messages.getAllMessages(reservation.sessionId)).toHaveLength(0)
+        } finally { engine.stop() }
+    })
+
     it('durably reserves a replacement while the source is active and reuses it after archival', async () => {
         const { store, engine } = createEngine()
         try {
@@ -596,7 +653,8 @@ describe('SyncEngine.clearOpenCodeSession', () => {
             expect(engine.getSessionByNamespace(source.id, 'default')?.hasConversationContent).toBe(false)
             expect(engine.getSessionByNamespace(reserved.sessionId, 'default')?.hasConversationContent).toBe(true)
             expect(engine.abortOpenCodeClearSession(source.id, 'default', currentReplacementId(engine, source.id))).toEqual({ type: 'success', sessionId: source.id })
-            expect(store.isOpenCodeClearDeliveryGated(reserved.sessionId)).toBe(false)
+            expect(store.isOpenCodeClearDeliveryGated(reserved.sessionId)).toBe(true)
+            expect(store.isOpenCodeClearDeliveryGated(source.id)).toBe(false)
             expect(engine.getSessionByNamespace(source.id, 'default')?.hasConversationContent).toBe(true)
             expect(engine.getSessionByNamespace(reserved.sessionId, 'default')?.hasConversationContent).toBe(false)
             expect(store.messages.getAllMessages(source.id).map((m) => m.localId)).toEqual(['held'])

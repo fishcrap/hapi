@@ -35,7 +35,7 @@ type TargetSession = { id: string; namespace: string; metadata?: unknown }
 export function resolveMessageTargetChain<T extends TargetSession>(
     source: T,
     lookup: (id: string) => T | null | undefined,
-    redirects: Pick<SessionRedirectStore, 'resolve'>
+    redirects: Pick<SessionRedirectStore, 'resolveForMessages'>
 ): T[] | null {
     const chain = [source]
     const seen = new Set([source.id])
@@ -48,7 +48,7 @@ export function resolveMessageTargetChain<T extends TargetSession>(
         // takes precedence, even when it belongs to a different namespace.
         let next = lookup(id)
         if (!next) {
-            const survivor = redirects.resolve(id, source.namespace)
+            const survivor = redirects.resolveForMessages(id, source.namespace)
             if (!survivor || seen.has(survivor)) return null
             next = lookup(survivor)
         }

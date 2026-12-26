@@ -1097,23 +1097,24 @@ function createHapiMcpServer(
                 const limit = args.limit ?? (args.groupOnly ? undefined : 30);
                 const includeInactive = args.includeInactive === true;
                 const groupOnly = args.groupOnly === true;
+                const warnings: string[] = [];
                 const sessions = await listPeerSessions({
                     ...(limit === undefined ? {} : { limit: peerListFetchLimit(limit, { excludeCaller: true }) }),
                     includeInactive,
-                    ...(groupOnly ? { groupLeaderId: client.sessionId } : {}),
+                    ...(groupOnly ? { groupLeaderId: client.sessionId, onWarning: (message: string) => warnings.push(message) } : {}),
                 });
                 const peerCount = sessions.filter((session) => session.id !== client.sessionId).length;
                 return {
                     content: [
                         {
                             type: 'text' as const,
-                            text: formatPeerSessionsList(sessions, {
+                            text: [...warnings, formatPeerSessionsList(sessions, {
                                 maxRows: limit,
                                 hasMore: limit !== undefined && peerCount > limit,
                                 excludeSessionId: client.sessionId,
                                 includeInactive,
                                 groupOnly,
-                            }),
+                            })].join('\n'),
                         },
                     ],
                     isError: false,

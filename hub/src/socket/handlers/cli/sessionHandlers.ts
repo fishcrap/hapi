@@ -102,6 +102,7 @@ const HUB_OWNED_METADATA_KEYS = [
     'opencodeRewind',
     'supersededBySessionId',
     'opencodeClearOperation',
+    'opencodeClearAborted',
     'opencodeForkPending',
     'titleSuggestionAutoAttemptedAt',
     'titleSuggestionTurn',

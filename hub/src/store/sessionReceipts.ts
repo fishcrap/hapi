@@ -54,7 +54,9 @@ export const SESSION_RECEIPTS_TABLE_SQL = `
 
 function parseOutcome(parsed: Record<string, unknown>): SessionReceiptOutcome | null {
     if (parsed.type === 'replied' && typeof parsed.text === 'string') return { type: 'replied', text: parsed.text }
-    if (parsed.type === 'no-reply') return { type: 'no-reply' }
+    if (parsed.type === 'no-reply') {
+        return parsed.reason === 'mixed-batch' ? { type: 'no-reply', reason: 'mixed-batch' } : { type: 'no-reply' }
+    }
     if (parsed.type === 'canceled') return { type: 'canceled' }
     if (parsed.type === 'died' && typeof parsed.reason === 'string') return { type: 'died', reason: parsed.reason }
     return null
@@ -176,7 +178,7 @@ export class SessionReceiptStore {
         outcome: SessionReceiptOutcome,
         turn?: { steerIds: string[]; sameParent: (parentId: string) => boolean }
     ): boolean {
-        // Every request in a corrected turn sees the same final steer row,
+        // Every request in a corrected or batched turn sees the same final continuation row,
         // including when the turn produced no text. A separate turn has a
         // different row even if it eventually replies with the same words.
         const lastSteer = turn?.steerIds.at(-1)

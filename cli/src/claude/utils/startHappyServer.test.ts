@@ -372,6 +372,12 @@ describe('startHappyServer skill_lookup', () => {
             const limited = await mcp.callTool({ name: 'list_peers', arguments: { groupOnly: true, limit: 3 } }) as ToolResult
             expect(limited.content?.[0]?.text).not.toContain('member-0  idle')
             expect(list).toHaveBeenLastCalledWith(expect.objectContaining({ includeInactive: false, groupLeaderId: 'parent-id' }))
+            list.mockImplementationOnce(async options => {
+                options?.onWarning?.('incomplete after /clear')
+                return []
+            })
+            const legacy = await mcp.callTool({ name: 'list_peers', arguments: { groupOnly: true } }) as ToolResult
+            expect(legacy.content?.[0]?.text).toContain('incomplete after /clear')
         } finally {
             list.mockRestore()
         }

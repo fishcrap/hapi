@@ -354,6 +354,8 @@ export const MetadataSchema = z.object({
     jobKeyRedirects: z.record(z.string(), z.string()).optional(),
     // Durable in-progress state for runner-backed OpenCode /clear.
     opencodeClearOperation: OpencodeClearOperationSchema.optional(),
+    // Retired preallocation. The source may already have started a later clear.
+    opencodeClearAborted: z.literal(true).optional(),
     preferredPermissionMode: PermissionModeSchema.optional(),
     preferredCopilotAgentMode: CopilotAgentModeSchema.optional(),
     flavor: z.string().nullish(),

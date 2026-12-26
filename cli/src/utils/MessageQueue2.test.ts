@@ -3,6 +3,19 @@ import { MessageQueue2 } from './MessageQueue2';
 import { hashObject } from './deterministicJson';
 
 describe('MessageQueue2', () => {
+    it('preserves peer task boundaries even on deferred ACK and retry', async () => {
+        const queue = new MessageQueue2<string>(mode => mode);
+        for (const id of ['web-1', 'web-2', 'ping-peer-a', 'ping-peer-b', 'web-3']) queue.push(id, 'same', id);
+        for (const ids of [['web-1', 'web-2'], ['ping-peer-a'], ['ping-peer-b'], ['web-3']]) {
+            const batch = await queue.waitForDeferredBatch();
+            expect(batch?.items.map(item => item.localId)).toEqual(ids);
+            queue.unshiftBatch(batch!);
+            const retry = await queue.waitForDeferredBatch();
+            expect(retry?.items.map(item => item.localId)).toEqual(ids);
+            queue.commitBatch(retry!);
+        }
+    });
+
     it('should create a queue', () => {
         const queue = new MessageQueue2<string>(mode => mode);
         expect(queue.size()).toBe(0);

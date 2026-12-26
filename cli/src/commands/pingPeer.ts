@@ -233,7 +233,7 @@ async function handleList(includeInactive: boolean, groupOnly: boolean): Promise
     const sessions = await listPeerSessions({
         ...(!groupOnly ? { limit: peerListFetchLimit(maxRows, { excludeCaller: Boolean(callerSessionId) }) } : {}),
         includeInactive,
-        ...(groupOnly ? { groupLeaderId: callerSessionId } : {})
+        ...(groupOnly ? { groupLeaderId: callerSessionId, onWarning: (message: string) => console.warn(message) } : {})
     })
     const peerCount = sessions.filter((session) => session.id !== callerSessionId).length
     console.log(formatPeerSessionsList(sessions, {

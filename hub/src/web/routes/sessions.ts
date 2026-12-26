@@ -218,29 +218,53 @@ function estimateBase64Bytes(base64: string): number {
     return Math.floor((len * 3) / 4) - padding
 }
 
-// Existing members keep the leader id they were spawned under. Follow completed
-// clears backwards within this namespace, even when the old rows are inactive.
-function groupLeaderIds(sessions: Session[], current: string, engine: SyncEngine, namespace: string): Set<string> {
-    const existing = new Set(sessions.map(session => session.id))
-    const predecessors = new Map<string, string[]>()
+/**
+ * Only a completed clear changes a group's leader. Its preallocated row is
+ * never a peer until then, including when an abort left the stub behind.
+ * Resolve once per leader for this snapshot and leave versioned rows intact.
+ */
+function peerDiscovery(sessions: Session[], engine: SyncEngine, namespace: string) {
+    const unavailable = new Set<string>()
+    const existing = new Map<string, Session>()
     for (const session of sessions) {
-        let next = session.metadata?.supersededBySessionId
-        if (!next) continue
-        if (!existing.has(next)) {
-            // The replacement may itself have been merged away after /clear.
-            const access = engine.resolveSessionAccess(next, namespace, { followRedirects: true })
-            if (!access.ok) continue
-            next = access.sessionId
+        existing.set(session.id, session)
+        const operation = session.metadata?.opencodeClearOperation
+        if (operation?.replacementSessionId && operation.state !== 'completed') {
+            unavailable.add(operation.replacementSessionId)
         }
-        const ids = predecessors.get(next) ?? []
-        ids.push(session.id)
-        predecessors.set(next, ids)
+        if (session.metadata?.opencodeClearAborted) unavailable.add(session.id)
     }
-    const ids = new Set([current])
-    for (const id of ids) {
-        for (const previous of predecessors.get(id) ?? []) ids.add(previous)
+    const resolved = new Map<string, string | null>()
+    function currentLeader(id: string): string | null {
+        const path = new Set<string>()
+        let current: string | null = id
+        while (current && !resolved.has(current)) {
+            if (path.has(current) || unavailable.has(current)) {
+                current = null
+                break
+            }
+            path.add(current)
+            const row = existing.get(current)
+            if (!row) {
+                const access = engine.resolveSessionAccess(current, namespace, { followRedirects: 'messages' })
+                current = access.ok && existing.has(access.sessionId) ? access.sessionId : null
+            } else if (row.metadata?.supersededBySessionId) {
+                current = row.metadata.supersededBySessionId
+            } else {
+                break
+            }
+        }
+        const target = current && resolved.has(current) ? resolved.get(current)! : current
+        for (const previous of path) resolved.set(previous, target)
+        return target
     }
-    return ids
+    return {
+        visible: sessions.filter(session => !unavailable.has(session.id)),
+        leaderOf(session: Session) {
+            const id = session.metadata?.groupLeaderId
+            return id ? currentLeader(id) : null
+        }
+    }
 }
 
 export function createSessionsRoutes(
@@ -267,22 +291,10 @@ export function createSessionsRoutes(
         const activeOnly = c.req.query('active') === 'true'
         const groupLeaderId = c.req.query('groupLeaderId')?.trim() || null
 
-        const allSessions = engine.getSessionsByNamespace(namespace)
-        const leaders = groupLeaderId ? groupLeaderIds(allSessions, groupLeaderId, engine, namespace) : null
-        // A preallocated OpenCode row inherits the member's group before it
-        // may run. Omit it from peer discovery until the source releases it.
-        const reserved = new Set<string>()
-        if (groupLeaderId || order === 'updatedAt') {
-            for (const source of allSessions) {
-                const operation = source.metadata?.opencodeClearOperation
-                if (operation?.replacementSessionId && operation.state !== 'completed' && operation.state !== 'aborted') {
-                    reserved.add(operation.replacementSessionId)
-                }
-            }
-        }
-        let sessionRecords = allSessions
-            .filter((session) => !reserved.has(session.id) && (!activeOnly || session.active)
-                && (!leaders || leaders.has(session.metadata?.groupLeaderId ?? '')))
+        const discovery = peerDiscovery(engine.getSessionsByNamespace(namespace), engine, namespace)
+        let sessionRecords = discovery.visible
+            .filter(session => (!activeOnly || session.active)
+                && (!groupLeaderId || discovery.leaderOf(session) === groupLeaderId))
             .sort((a, b) => {
                 // Peer discovery wants newest activity first before limit truncation.
                 if (order === 'updatedAt') {
@@ -310,8 +322,9 @@ export function createSessionsRoutes(
                 // Same allocator as SSE emits — equal-ms terminal patches stay applyable.
                 attachedJobUpdatedAt: attachedJobVersions.get(session.id) ?? 0
             })
-            // Project the current id only in this scoped result. Keep the versioned row intact.
-            if (groupLeaderId && summary.metadata) summary.metadata.groupLeaderId = groupLeaderId
+            if ((groupLeaderId || order === 'updatedAt') && summary.metadata?.groupLeaderId) {
+                summary.metadata.groupLeaderId = discovery.leaderOf(session) ?? undefined
+            }
             return {
                 ...summary,
                 futureScheduledMessageCount: scheduledCounts.get(session.id) ?? 0,
@@ -319,7 +332,10 @@ export function createSessionsRoutes(
             }
         })
 
-        return c.json({ sessions, serverTime: Date.now(), hubGeneration: engine.hubGeneration })
+        return c.json({
+            sessions, serverTime: Date.now(), hubGeneration: engine.hubGeneration,
+            ...(groupLeaderId ? { groupMembersResolved: true } : {})
+        })
     })
 
     // Keyword inventory search — not recency-bounded like list_peers / GET ?limit=.
@@ -347,7 +363,8 @@ export function createSessionsRoutes(
             : 30
 
         const namespace = c.get('namespace')
-        const ranked = engine.getSessionsByNamespace(namespace)
+        const discovery = peerDiscovery(engine.getSessionsByNamespace(namespace), engine, namespace)
+        const ranked = discovery.visible
             .map((session) => ({
                 session,
                 score: scoreSessionSearchMatch(session, normalizedQuery)
@@ -366,6 +383,7 @@ export function createSessionsRoutes(
         const nextScheduledAt = engine.getNextScheduledAtBySessionIds(ranked.map((session) => session.id))
         const sessions = ranked.map((session) => {
             const summary = toSessionSummary(session)
+            if (summary.metadata?.groupLeaderId) summary.metadata.groupLeaderId = discovery.leaderOf(session) ?? undefined
             return {
                 ...summary,
                 futureScheduledMessageCount: scheduledCounts.get(session.id) ?? 0,
@@ -436,9 +454,8 @@ export function createSessionsRoutes(
         }
 
         const namespace = c.get('namespace')
-        const sessionsById = new Map(
-            engine.getSessionsByNamespace(namespace).map((session) => [session.id, session])
-        )
+        const discovery = peerDiscovery(engine.getSessionsByNamespace(namespace), engine, namespace)
+        const sessionsById = new Map(discovery.visible.map(session => [session.id, session]))
         const normalizedSessionIds = sessionIds === undefined
             ? undefined
             : [...new Set(sessionIds.map((sessionId) => sessionId.trim()).filter(Boolean))]

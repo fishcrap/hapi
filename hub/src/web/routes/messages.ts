@@ -197,7 +197,7 @@ export function createMessagesRoutes(getSyncEngine: () => SyncEngine | null): Ho
             if (!parsed.data.localId?.startsWith(PEER_MESSAGE_LOCAL_ID_PREFIX)) {
                 return c.json({ error: 'A peer caller requires a peer message ID' }, 400)
             }
-            const caller = engine.resolveSessionAccess(parsed.data.peerCallerSessionId, c.get('namespace'), { followRedirects: true })
+            const caller = engine.resolveSessionAccess(parsed.data.peerCallerSessionId, c.get('namespace'), { followRedirects: 'messages' })
             if (!caller.ok) return c.json({ error: 'Peer caller not found' }, 404)
             peerCallerSessionId = caller.sessionId
         }

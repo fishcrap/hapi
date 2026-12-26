@@ -1,4 +1,8 @@
 import { describe, expect, it } from 'bun:test'
+import { Database } from 'bun:sqlite'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import type { SyncEvent } from '@hapi/protocol/types'
 import { Store } from '../store'
 import { RpcRegistry } from '../socket/rpcRegistry'
@@ -21,10 +25,45 @@ function claudeMetadata(extra: Record<string, unknown> = {}) {
 }
 
 describe('SessionRedirectStore', () => {
+    it('upgrades an existing redirect table and keeps both targets after a cold restart', () => {
+        const dir = mkdtempSync(join(tmpdir(), 'hapi-redirects-'))
+        const path = join(dir, 'hub.db')
+        try {
+            new Store(path).close()
+            const db = new Database(path)
+            db.exec(`
+                DROP INDEX idx_session_redirects_message_target;
+                ALTER TABLE session_redirects DROP COLUMN message_target_id;
+                INSERT INTO session_redirects (old_id, new_id, namespace, created_at)
+                VALUES ('former', 'old', 'default', 1);
+            `)
+            db.close()
+            const upgraded = new Store(path)
+            try {
+                expect(upgraded.sessionRedirects.resolveForMessages('former', 'default')).toBe('old')
+                upgraded.sessionRedirects.record('old', 'native', 'default', { messageTargetId: 'current' })
+            } finally {
+                upgraded.close()
+            }
+            const reopened = new Store(path)
+            try {
+                expect(reopened.sessionRedirects.resolve('former', 'default')).toBe('native')
+                expect(reopened.sessionRedirects.resolveForMessages('former', 'default')).toBe('current')
+                expect(reopened.sessionRedirects.resolveForMessages('former', 'other')).toBeNull()
+                reopened.sessions.getOrCreateSession('reused', {}, null, 'other', undefined, undefined, undefined, 'former')
+                expect(reopened.sessionRedirects.resolveForMessages('former', 'default')).toBeNull()
+            } finally {
+                reopened.close()
+            }
+        } finally {
+            rmSync(dir, { recursive: true, force: true })
+        }
+    })
+
     it('path-compresses chains so every pointer targets the survivor', () => {
         const store = new Store(':memory:')
-        store.sessionRedirects.record('a', 'b', 'ns', 1)
-        store.sessionRedirects.record('b', 'c', 'ns', 2)
+        store.sessionRedirects.record('a', 'b', 'ns', { now: 1 })
+        store.sessionRedirects.record('b', 'c', 'ns', { now: 2 })
 
         expect(store.sessionRedirects.resolve('a', 'ns')).toBe('c')
         expect(store.sessionRedirects.resolve('b', 'ns')).toBe('c')

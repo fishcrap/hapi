@@ -1,5 +1,6 @@
 import {
     SESSION_RECEIPT_MAX_PENDING,
+    PEER_MESSAGE_LOCAL_ID_PREFIX,
     buildSessionReceiptMessageLocalId,
     extractSearchableMessageText,
     isObject,
@@ -132,7 +133,11 @@ function peerCaller(content: unknown): string | undefined {
         ? content.meta.peerCallerSessionId : undefined
 }
 
-function isSteer(content: unknown): boolean {
+function mixedPeerBatch(content: unknown): boolean {
+    return isObject(content) && isObject(content.meta) && content.meta.hapiMixedPeerBatch === true
+}
+
+function isTurnContinuation(content: unknown): boolean {
     return isObject(content) && content.role === 'user'
         && isObject(content.meta) && content.meta.hapiTurnContinuation === true
 }
@@ -184,6 +189,16 @@ function findSessionReceiptReply(
     // Not read yet. Whether that is final is the caller's decision (the child may come back).
     if (lookup.status !== 'invoked') return { outcome: null, replyId: null }
     const task = lookup.message
+    if (mixedPeerBatch(task.content)) {
+        return { outcome: { type: 'no-reply', reason: 'mixed-batch' }, replyId: null, sawLaterPrompt: true }
+    }
+    const owner = peerCaller(task.content)
+    const otherRecipient = (localId: string, content: unknown) => {
+        if (mixedPeerBatch(content)) return true
+        const caller = peerCaller(content)
+        if (input.otherRecipient) return input.otherRecipient(localId, caller)
+        return caller ? caller !== owner : localId.startsWith(PEER_MESSAGE_LOCAL_ID_PREFIX)
+    }
     const taskSeq = store.messages.getSeqById(childSessionId, task.id)
     if (taskSeq === null) return { outcome: { type: 'canceled' }, replyId: null }
 
@@ -191,8 +206,8 @@ function findSessionReceiptReply(
     // consumption position `(invoked_at, seq)`: a task queued during an earlier
     // turn gets a lower `seq` than that turn's final answer, so scanning by
     // `seq` alone would mistake the previous turn's answer for this task's.
-    // Prompts consumed together with the task share its `invokedAt` and its
-    // turn; the first later invoked user prompt ends the turn.
+    // Separate ACKs can share an invokedAt millisecond. A different
+    // caller still ends the watch, even before their receipt is registered.
     //
     // The CLI's echo of the prompt is not one: Claude replays each prompt the
     // hub delivers as a `user` row, stamped invoked when it reaches the hub,
@@ -203,7 +218,7 @@ function findSessionReceiptReply(
     let replyId: string | null = null
     let sawLaterPrompt = false
     let turnClosed = false
-    const steerIds = isSteer(task.content) ? [task.id] : []
+    const steerIds = isTurnContinuation(task.content) ? [task.id] : []
     const settledSteers = input.settledSteers ? new Set(input.settledSteers) : null
     // The latest reply a `ready` row closed: a finished turn's, whatever was said after it.
     let closedReply: { text: string; replyId: string | null } | undefined
@@ -213,12 +228,11 @@ function findSessionReceiptReply(
         if (page.length === 0) break
         for (const row of page) {
             if (isTranscriptEcho(row.content)) continue
-            // A steer only continues the turn it actually joined. After a ready
+            // Steers and batched prompts only continue the turn they joined. After a ready
             // marker (even an empty turn), or after a heartbeat settled the
             // receipt, a new steer must cut off the previous caller's watch.
-            if (row.localId && isSteer(row.content)) {
-                const caller = peerCaller(row.content)
-                if (turnClosed || (settledSteers && !settledSteers.has(row.id)) || input.otherRecipient?.(row.localId, caller)) {
+            if (row.localId && isTurnContinuation(row.content)) {
+                if (turnClosed || (settledSteers && !settledSteers.has(row.id)) || otherRecipient(row.localId, row.content)) {
                     sawLaterPrompt = true
                     break
                 }
@@ -233,8 +247,10 @@ function findSessionReceiptReply(
                 if (reply !== null && reply.trim().length > 0) closedReply = { text: reply, replyId }
             }
             // Any later prompt ends the turn, one with no searchable text too (attachments only).
-            if (unwrapRoleWrappedRecordEnvelope(row.content)?.role === 'user'
-                && row.invokedAt != null && row.invokedAt !== task.invokedAt) {
+            if (unwrapRoleWrappedRecordEnvelope(row.content)?.role === 'user' && row.invokedAt != null
+                && (row.invokedAt !== task.invokedAt || turnClosed
+                    || (owner && !peerCaller(row.content))
+                    || (row.localId && otherRecipient(row.localId, row.content)))) {
                 sawLaterPrompt = true
                 break
             }
@@ -307,7 +323,7 @@ export class SessionReceiptService {
         if (!parent) return false
         let path = this.store.getMessageTargetChain(candidateId)
         if (path?.length === 0) {
-            const redirect = this.store.sessionRedirects.resolve(candidateId, parent.namespace)
+            const redirect = this.store.sessionRedirects.resolveForMessages(candidateId, parent.namespace)
             if (redirect) path = this.store.getMessageTargetChain(redirect)
         }
         const candidate = path?.at(-1)
@@ -323,8 +339,13 @@ export class SessionReceiptService {
         // On startup the cache may still be empty. The original SQLite row
         // is sufficient proof even before the parent reconnects.
         if (this.store.messages.lookupQueuedMessage(parentId, localId).status !== 'absent') return true
-        return this.store.getMessageTargetChain(parentId)?.some(row => row.id !== parentId
-            && this.store.messages.lookupQueuedMessage(row.id, localId).status !== 'absent') ?? false
+        for (const row of this.store.getMessageTargetChain(parentId) ?? []) {
+            if (row.id !== parentId && this.store.messages.lookupQueuedMessage(row.id, localId).status !== 'absent') return true
+            for (const historyId of this.store.sessionRedirects.separateHistories(row.id, row.namespace)) {
+                if (this.store.messages.lookupQueuedMessage(historyId, localId).status === 'invoked') return true
+            }
+        }
+        return false
     }
 
     private postOnce(parentId: string, payload: { text: string; localId: string }): Promise<void> {
@@ -646,7 +667,7 @@ export class SessionReceiptService {
                 if (callerId) return !this.sameParent(receipt.parentSessionId, callerId)
                 const recipients = this.store.sessionReceipts.recipientsForTask(receipt.childSessionId, localId)
                 // An anonymous peer steer cannot safely extend an existing watch.
-                if (!recipients.length) return localId.startsWith('ping-peer-')
+                if (!recipients.length) return localId.startsWith(PEER_MESSAGE_LOCAL_ID_PREFIX)
                 return recipients.some(id => !this.sameParent(receipt.parentSessionId, id))
             },
             settledSteers: receipt.outcome ? receipt.steerIds ?? [] : undefined

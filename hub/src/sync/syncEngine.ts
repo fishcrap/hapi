@@ -1749,15 +1749,17 @@ export class SyncEngine {
      * Session lookup for route handlers. With `followRedirects`, a merged-away
      * id resolves to its surviving session and callers must continue with the
      * returned `sessionId`; only clients that rebind to that id opt in (CLI
-     * REST always; web via FOLLOW_SESSION_REDIRECTS_HEADER).
+     * REST always; web via FOLLOW_SESSION_REDIRECTS_HEADER). For a caller's
+     * identity use 'messages' so a clear can move it away from its history.
      */
     resolveSessionAccess(
         sessionId: string,
         namespace: string,
-        opts?: { followRedirects?: boolean }
+        opts?: { followRedirects?: boolean | 'messages' }
     ): { ok: true; sessionId: string; session: Session } | { ok: false; reason: 'not-found' | 'access-denied' } {
         return opts?.followRedirects
-            ? this.sessionCache.resolveSessionAccessFollowingRedirects(sessionId, namespace)
+            ? this.sessionCache.resolveSessionAccessFollowingRedirects(sessionId, namespace,
+                opts.followRedirects === 'messages' ? 'messages' : 'history')
             : this.sessionCache.resolveSessionAccess(sessionId, namespace)
     }
 
@@ -5925,7 +5927,7 @@ export class SyncEngine {
             if (replacementSessionId !== operation.replacementSessionId) {
                 return { type: 'error', message: 'Clear reservation not found', code: 'clear_unavailable' }
             }
-            this.sessionCache.refreshConversationContent(operation.replacementSessionId)
+            this.sessionCache.refreshSession(operation.replacementSessionId)
             return { type: 'success', sessionId }
         }
         const required = { replacementSessionId, state: expectedState, requireInactive }
@@ -5935,7 +5937,7 @@ export class SyncEngine {
             const current = latest.metadata.opencodeClearOperation
             if (!current) break
             if (current.replacementSessionId === required.replacementSessionId && current.state === 'aborted') {
-                this.sessionCache.refreshConversationContent(current.replacementSessionId)
+                this.sessionCache.refreshSession(current.replacementSessionId)
                 return { type: 'success', sessionId }
             }
             if ((required.requireInactive && latest.active)
@@ -5947,7 +5949,7 @@ export class SyncEngine {
             }, latest.metadataVersion, namespace, required)
             if (result.result === 'success') {
                 this.sessionCache.refreshSession(sessionId)
-                this.sessionCache.refreshConversationContent(current.replacementSessionId)
+                this.sessionCache.refreshSession(current.replacementSessionId)
                 return { type: 'success', sessionId }
             }
             if (result.result !== 'version-mismatch') break
@@ -6047,7 +6049,7 @@ export class SyncEngine {
             }
         }
 
-        if (operation.state === 'reserved') {
+        if (operation.state === 'reserved' || operation.state === 'abort-needed' || operation.state === 'aborted') {
             return { type: 'error', message: 'Native OpenCode cleanup is not confirmed', code: 'clear_unavailable' }
         }
         if (operation.state === 'cleanup-confirmed') {
@@ -6784,7 +6786,7 @@ export class SyncEngine {
         // The replacement does not carry the reservation itself. Check the
         // source record too, before a direct resume can fresh-spawn this id.
         if (initialSession.metadata?.flavor === 'opencode' && this.store.isOpenCodeClearDeliveryGated(access.sessionId)) {
-            return { type: 'error', code: 'resume_unavailable', message: 'OpenCode /clear is still in progress' }
+            return { type: 'error', code: 'resume_unavailable', message: 'This OpenCode /clear replacement is not available' }
         }
         if (initialSession.metadata?.codexResumePending) {
             if (!await this.reconcileCodexResume(initialSession)) return { type: 'error', message: 'Codex resume startup is still unconfirmed', code: 'resume_failed', rollbackSafe: false }
@@ -7314,7 +7316,7 @@ export class SyncEngine {
         }
 
         if (access.session.metadata?.flavor === 'opencode' && this.store.isOpenCodeClearDeliveryGated(access.sessionId)) {
-            return { type: 'error', code: 'resume_unavailable', message: 'OpenCode /clear is still in progress' }
+            return { type: 'error', code: 'resume_unavailable', message: 'This OpenCode /clear replacement is not available' }
         }
         let session = access.session
         if (session.metadata?.codexResumePending) {

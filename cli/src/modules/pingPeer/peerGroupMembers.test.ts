@@ -87,7 +87,8 @@ describe('list_peers group member discovery', () => {
     function groupHttp(
         seenParams: Array<Record<string, unknown> | undefined>,
         answer: (params: Record<string, unknown> | undefined) => PeerSessionListEntry[],
-        callerRow: PeerSessionListEntry | null
+        callerRow: PeerSessionListEntry | null,
+        groupMembersResolved?: boolean
     ): AxiosInstance {
         return {
             post: vi.fn(async (url: string) => {
@@ -101,7 +102,7 @@ describe('list_peers group member discovery', () => {
                 }
                 if (url.endsWith('/api/sessions')) {
                     seenParams.push(config?.params)
-                    return { status: 200, data: { sessions: answer(config?.params) } }
+                    return { status: 200, data: { sessions: answer(config?.params), groupMembersResolved } }
                 }
                 throw new Error(`unexpected GET ${url}`)
             })
@@ -120,6 +121,17 @@ describe('list_peers group member discovery', () => {
 
         expect(seenParams).toEqual([{ order: 'updatedAt', active: 'true', groupLeaderId: LEADER }])
         expect(result.map((s) => s.id)).toEqual([LEADER, 'member-1'])
+    })
+
+    it.each([true, undefined])('warns even for an empty group if the hub cannot confirm clear handling (%s)', async supported => {
+        const http = groupHttp([], () => [], null, supported)
+        const onWarning = vi.fn()
+        const options = { apiUrl: 'http://hub.test', accessToken: 'tok', http, onWarning }
+        await listPeerSessions(options)
+        expect(onWarning).not.toHaveBeenCalled()
+        await listPeerSessions({ ...options, groupLeaderId: LEADER })
+        if (supported) expect(onWarning).not.toHaveBeenCalled()
+        else expect(onWarning).toHaveBeenCalledWith(expect.stringContaining('/clear'))
     })
 
     it('still lists every member against a hub that ignores groupLeaderId, however old they are', async () => {

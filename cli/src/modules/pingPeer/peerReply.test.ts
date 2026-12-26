@@ -12,6 +12,9 @@ type Poll = {
     earlier?: string
     replyAfterTask?: boolean
     later?: string
+    laterCaller?: string
+    mixedBatch?: boolean
+    sameTime?: boolean
     batched?: boolean
     ready?: boolean
     active?: boolean
@@ -40,10 +43,15 @@ function hub(options: { polls?: Poll[]; scheduled?: string; canceled?: boolean; 
                 if (c.earlier) before.push({ id: 'u0', localId: 'task-0', invoked: true, content: text('user', 'earlier task') }, { id: 'r0', content: text('agent', c.earlier) })
                 if (c.reply) (c.invoked || c.replyAfterTask ? after : before).push({ id: 'r', content: text('agent', c.reply) })
                 if (c.batched) after.unshift({ id: 'u1', localId: 'task-1b', batched: true, content: text('user', 'and this') })
-                if (c.later) after.push({ id: 'u2', localId: 'task-2', invoked: true, content: text('user', 'next task') }, { id: 'r2', content: text('agent', c.later) })
+                if (c.later) after.push({
+                    id: 'u2', localId: c.laterCaller == null ? 'task-2' : 'ping-peer-task-2', invoked: true, batched: c.sameTime,
+                    content: { ...text('user', 'next task'), meta: { peerCallerSessionId: c.laterCaller || undefined } }
+                }, { id: 'r2', content: text('agent', c.later) })
                 if (c.ready) after.push({ id: 'e', content: { role: 'agent', content: { type: 'event', data: { type: 'ready' } } } })
                 if (options.scheduled) after.push({ id: 's', scheduledAt: 1, content: text('user', options.scheduled) })
-                const task = { id: 't', localId: 'task-1', invoked: c.invoked, content: text('user', 'task') }
+                const task = { id: 't', localId: 'task-1', invoked: c.invoked, content: {
+                    ...text('user', 'task'), meta: { hapiMixedPeerBatch: c.mixedBatch }
+                } }
                 const rows: any[] = [
                     ...before.map((row, i) => ({ ...row, seq: i + 1 })),
                     ...(options.canceled ? [] : [{ ...task, seq: 10 }]),
@@ -111,6 +119,23 @@ describe('forwardPeerReply', () => {
             'Reply from peer [Peer](/sessions/peer-1):\n\nanswer 1\n\n'
             + 'The peer then took 1 more message(s), a steer or a later task, before its turn ended. Its latest reply:\n\nanswer 2'
         ])
+    })
+
+    it.each(['other', ''])('stops at a different or anonymous peer even on a timestamp tie (%s)', async laterCaller => {
+        const poll = { ...done('my answer'), laterCaller, later: 'foreign result', sameTime: true }
+        expect(await forwarded([poll, poll])).toEqual(['Reply from peer [Peer](/sessions/peer-1):\n\nmy answer'])
+    })
+
+    it('keeps a later correction from the same caller', async () => {
+        const poll = { ...done('first'), laterCaller: 'caller', later: 'my correction' }
+        expect((await forwarded([poll, poll]))[0]).toContain('my correction')
+    })
+
+    it('withholds a mixed native batch even if the watched message was last', async () => {
+        const poll = { ...done('shared answer body'), mixedBatch: true }
+        const [message] = await forwarded([poll, poll])
+        expect(message).not.toContain('shared answer body')
+        expect(message).toContain('different callers')
     })
 
     it('forwards the end of the turn a steered task joined, not output from before it', async () => {

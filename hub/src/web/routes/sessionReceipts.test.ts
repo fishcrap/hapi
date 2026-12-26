@@ -21,7 +21,8 @@ function setup() {
         clearTimer: () => undefined
     })
     // The engine's namespace-aware session lookup, as the real one answers for stored rows.
-    const resolveSessionAccess = (sessionId: string, namespace: string) => {
+    const resolveSessionAccess = (id: string, namespace: string, opts?: { followRedirects?: boolean | 'messages' }) => {
+        const sessionId = opts?.followRedirects === 'messages' ? store.sessionRedirects.resolveForMessages(id, namespace) ?? id : id
         const stored = store.sessions.getSession(sessionId)
         return stored && stored.namespace === namespace
             ? { ok: true as const, sessionId, session: { id: sessionId } }
@@ -53,6 +54,22 @@ async function call(app: Hono<WebAppEnv>, method: 'GET' | 'POST', path: string, 
 }
 
 describe('session receipt routes', () => {
+    it('registers a late receipt for the logical caller after both clear and native dedup', async () => {
+        const { app, store } = setup()
+        for (const id of ['history', 'current', 'worker']) {
+            store.sessions.getOrCreateSession(id, { path: '/tmp' }, null, 'default', undefined, undefined, undefined, id)
+        }
+        store.sessionRedirects.record('old', 'history', 'default', { messageTargetId: 'current' })
+        store.messages.addMessage('worker', {
+            role: 'user', content: { type: 'text', text: 'question' }, meta: { peerCallerSessionId: 'old' }
+        }, 'ping-peer-q')
+        const body = { parentSessionId: 'old', taskLocalId: 'ping-peer-q', kind: 'turn_end' }
+        const late = await call(app, 'POST', '/sessions/worker/receipts', body)
+        expect(late).toMatchObject({ status: 201, body: { receipt: { parentSessionId: 'current' } } })
+        const wrong = await call(app, 'POST', '/sessions/worker/receipts', { ...body, parentSessionId: 'history' })
+        expect(wrong.status).toBe(409)
+    })
+
     it('registers one receipt per message for a session the caller may reach', async () => {
         const { app, store } = setup()
         store.sessions.getOrCreateSession('home', { path: '/tmp', flavor: 'claude' }, null, 'default', undefined, undefined, undefined, 'home')

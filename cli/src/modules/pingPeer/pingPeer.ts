@@ -14,6 +14,7 @@ import { randomUUID } from 'node:crypto'
 import axios, { type AxiosInstance } from 'axios'
 import {
     FOLLOW_SESSION_REDIRECTS_HEADER,
+    PEER_MESSAGE_LOCAL_ID_PREFIX,
     extractAssistantPlainText,
     getPermissionModesForFlavor,
     isObject,
@@ -153,7 +154,7 @@ export type PingPeerResult = {
  * from the session-end synthetic sweep, preserving unconsumed peer messages
  * for replay and keeping invocation timestamps tied to consumption ACKs.
  */
-export const PEER_MESSAGE_LOCAL_ID_PREFIX = 'ping-peer-'
+export { PEER_MESSAGE_LOCAL_ID_PREFIX }
 
 export function createPeerMessageLocalId(): string {
     return `${PEER_MESSAGE_LOCAL_ID_PREFIX}${randomUUID()}`
@@ -170,6 +171,8 @@ export type ListPeerSessionsOptions = {
     includeInactive?: boolean
     /** Only return sessions whose group leader is this session id (filtered by the hub before limit). */
     groupLeaderId?: string
+    /** A legacy Hub can only answer with best-effort direct membership. */
+    onWarning?: (warning: string) => void
 }
 
 export type SearchPeerSessionsOptions = {
@@ -305,7 +308,7 @@ async function listSessions(
     apiUrl: string,
     jwt: string,
     http: AxiosInstance,
-    options: { limit?: number; order?: 'updatedAt'; activeOnly?: boolean; groupLeaderId?: string } = {}
+    options: Pick<ListPeerSessionsOptions, 'limit' | 'order' | 'groupLeaderId' | 'onWarning'> & { activeOnly?: boolean } = {}
 ): Promise<PingPeerSessionSummary[]> {
     const params: Record<string, string | number> = {}
     if (options.limit !== undefined) {
@@ -347,6 +350,9 @@ async function listSessions(
             : null
     if (!sessions) {
         throw new PingPeerError('auth_failed', 'failed to list sessions (unexpected response)')
+    }
+    if (options.groupLeaderId && body?.groupMembersResolved !== true) {
+        options.onWarning?.('This Hub may omit members after /clear or list unused replacements. Upgrade the Hub for reliable group discovery.')
     }
     return sessions as PingPeerSessionSummary[]
 }
@@ -616,10 +622,11 @@ export async function listPeerSessions(
         listSessions(apiUrl, jwt, http, {
             // A group is listed whole. Its members can be older than the newest sessions of the namespace, and a hub
             // that does not know `groupLeaderId` answers with the newest rows it has, so no limit is sent: the
-            // filter below then still sees every member.
+            // filter below then still sees every direct member.
             ...(groupLeaderId ? {} : { limit: options.limit ?? 200 }),
             order: options.order ?? 'updatedAt',
             activeOnly: !options.includeInactive,
+            onWarning: options.onWarning,
             groupLeaderId
         }),
         fetchMachineLabels(apiUrl, jwt, http),
@@ -1165,6 +1172,8 @@ export type InspectPeerMessage = {
     localId?: string
     seq?: number
     invokedAt?: number | null
+    peerCallerSessionId?: string
+    mixedPeerBatch?: boolean
 }
 
 export type InspectPeerResult = {
@@ -1268,11 +1277,13 @@ async function fetchSessionMessages(
         if (!isObject(row)) continue
         // A future scheduled message is not part of the turn being watched.
         if (watch && row.invokedAt == null && typeof row.scheduledAt === 'number') continue
-        const isUser = isObject(row.content) && row.content.role === 'user'
+        const user = isObject(row.content) && row.content.role === 'user' ? row.content : null
+        const meta = watch && user && isObject(user.meta) ? user.meta : undefined
+        if (meta?.isTranscriptEcho === true) continue
         const snippet = watch && isReadyEvent(row.content)
             ? { id: '', role: 'ready', text: '', createdAt: null }
             // A text-less user row still bounds the watched turn.
-            : extractInspectMessageSnippet(row.content, watch) ?? (watch && isUser ? { id: '', role: 'user', text: '', createdAt: null } : null)
+            : extractInspectMessageSnippet(row.content, watch) ?? (watch && user ? { id: '', role: 'user', text: '', createdAt: null } : null)
         if (!snippet) continue
         out.push({
             ...snippet,
@@ -1280,6 +1291,8 @@ async function fetchSessionMessages(
             createdAt: typeof row.createdAt === 'number' ? row.createdAt : null,
             ...(watch ? {
                 seq: typeof row.seq === 'number' ? row.seq : undefined,
+                peerCallerSessionId: typeof meta?.peerCallerSessionId === 'string' ? meta.peerCallerSessionId : undefined,
+                mixedPeerBatch: meta?.hapiMixedPeerBatch === true,
                 invokedAt: typeof row.invokedAt === 'number' ? row.invokedAt : null
             } : {}),
             ...(typeof row.localId === 'string' ? { localId: row.localId } : {})
@@ -1541,6 +1554,7 @@ export async function forwardPeerReply(options: ForwardPeerReplyOptions): Promis
     let reply: InspectPeerMessage | undefined
     let latest: InspectPeerMessage | undefined
     let laterPrompts = 0
+    let mixedBatch = false
     // Confirm on two polls in a row: a `ready` left by the previous turn can trail the task row.
     let endedPolls = 0
     let idlePolls = 0
@@ -1574,18 +1588,27 @@ export async function forwardPeerReply(options: ForwardPeerReplyOptions): Promis
                 if (!task) throw new PingPeerError('not_found', 'task row not found')
             }
             consumed = task.invokedAt != null
-            const after = rows.slice(rows.indexOf(task) + 1)
+            // Stop before another caller's turn, including a peer that did
+            // not request a receipt or was consumed in the same millisecond.
+            // Keep the ordinary two-reply report for same-caller follow-ups.
+            mixedBatch = task.mixedPeerBatch === true
+            const tail = rows.slice(rows.indexOf(task) + 1)
+            const knownPeerTask = !!task.peerCallerSessionId
+            const boundary = tail.findIndex(row => {
+                if (row.role !== 'user' || row.invokedAt == null) return false
+                if (row.mixedPeerBatch) return true
+                if (row.peerCallerSessionId) return row.peerCallerSessionId !== options.callerSessionId
+                return knownPeerTask || row.localId?.startsWith(PEER_MESSAGE_LOCAL_ID_PREFIX) === true
+            })
+            const after = mixedBatch ? [] : boundary < 0 ? tail : tail.slice(0, boundary)
             const last = after.filter((m) => m.role !== 'user').at(-1)
-            // Rows are ordered by consumption, so the answer ends at the next prompt the peer took on its own;
-            // prompts consumed together with the task share its turn. The hub does not persist whether that
-            // prompt steered this turn or started a new one, so the latest reply is reported alongside.
             const isText = (m: InspectPeerMessage) => m.role !== 'user' && m.role !== 'ready'
             const isLaterPrompt = (m: InspectPeerMessage) => m.role === 'user' && m.invokedAt != null && m.invokedAt !== task!.invokedAt
             const next = after.findIndex(isLaterPrompt)
             reply = consumed ? (next === -1 ? after : after.slice(0, next)).filter(isText).at(-1) : undefined
             latest = consumed && next !== -1 ? after.slice(next).filter(isText).at(-1) : undefined
             laterPrompts = after.filter(isLaterPrompt).length
-            const ended = consumed && !session.thinking && last?.role === 'ready'
+            const ended = consumed && (mixedBatch || boundary >= 0 || (!session.thinking && last?.role === 'ready'))
             // The hub keeps an unconsumed peer task for replay, so a peer that went offline before reading it
             // may still run it after a resume: only a stop after consumption ends the watch.
             endedPolls = consumed && (ended || !session.active) ? endedPolls + 1 : 0
@@ -1600,6 +1623,8 @@ export async function forwardPeerReply(options: ForwardPeerReplyOptions): Promis
         ? `The task sent to peer ${link} was canceled before it ran.`
         : !finished()
         ? `Peer ${link} has not finished after ${REPLY_TIMEOUT_MS / 3_600_000}h; check it with inspect_peer.`
+        : mixedBatch
+            ? `Peer ${link} received tasks from different callers in one batch. The shared answer was withheld.`
         : latest
             ? `Reply from peer ${link}:\n\n${reply?.text ?? '(nothing before its next message)'}\n\n`
                 + `The peer then took ${laterPrompts} more message(s), a steer or a later task, before its turn ended. Its latest reply:\n\n${latest.text}`

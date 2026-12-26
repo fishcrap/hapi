@@ -1155,6 +1155,7 @@ it.each([
         const session = store.sessions.getOrCreateSession('preserve-clear-link', {
             supersededBySessionId: 'owned-target',
             opencodeClearOperation: operation,
+            opencodeClearAborted: true,
             opencodeForkPending: true,
             jobsAcceptedFromSessionIds: ['old-session'],
             jobsTransferredToSessionId: 'merge-target',
@@ -1181,6 +1182,7 @@ it.each([
         expect(store.sessions.getSessionByNamespace(session.id, 'default')?.metadata).toMatchObject({
             supersededBySessionId: 'owned-target',
             opencodeClearOperation: operation,
+            opencodeClearAborted: true,
             opencodeForkPending: true,
             jobsAcceptedFromSessionIds: ['old-session'],
             jobsTransferredToSessionId: 'merge-target',

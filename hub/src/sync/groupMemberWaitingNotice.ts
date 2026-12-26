@@ -240,9 +240,17 @@ export class GroupMemberWaitingNoticeService {
         const sources = this.deps.store.sessionRedirects.mergedSources(member.id, member.namespace)
         const identities = [member.id, ...sources]
         const queuedBeforeMerge = identities.some(id => this.enqueued.has(noticeKey(id, request.id)))
+        const histories = new Set(chain.flatMap(row =>
+            this.deps.store.sessionRedirects.separateHistories(row.id, member.namespace)))
         let queued = false
         for (const id of identities) {
             const noticeId = buildGroupMemberWaitingLocalId(id, request.id)
+            for (const historyId of histories) {
+                if (this.deps.store.messages.lookupQueuedMessage(historyId, noticeId).status === 'invoked') {
+                    this.settled.add(key)
+                    return null
+                }
+            }
             for (const row of chain) {
                 const { status } = this.deps.store.messages.lookupQueuedMessage(row.id, noticeId)
                 if (status === 'invoked') {

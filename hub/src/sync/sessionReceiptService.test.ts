@@ -747,6 +747,70 @@ describe('SessionReceiptService: what the child reports itself', () => {
         expect(h.sent).toHaveLength(2)
     })
 
+    it.each([false, true])('sends a single receipt for the same caller’s native batch (late: %s)', async late => {
+        const h = makeHarness()
+        for (const id of ['home', 'worker']) session(h, id)
+        const ids = ['ping-peer-first', 'ping-peer-second', 'ping-peer-third']
+        for (const id of ids) {
+            h.store.messages.addMessage('worker', {
+                role: 'user', content: { type: 'text', text: id }, meta: { peerCallerSessionId: 'home' }
+            }, id, null, 500)
+        }
+        const register = () => {
+            for (const id of [...ids].reverse()) h.service.register('worker', { ...request(), taskLocalId: id })
+        }
+        if (!late) register()
+        h.store.recordMessagesConsumed('worker', [...ids].reverse(), 600, 'default')
+        // Replay cannot split an existing batch or change its acknowledgement.
+        h.store.recordMessagesConsumed('worker', [ids[0]!], 605, 'default')
+        h.store.messages.addMessage('worker', { role: 'agent', content: { type: 'text', text: 'Combined answer' } }, undefined, null, 610)
+        h.store.messages.addMessage('worker', { role: 'agent', content: { type: 'event', data: { type: 'ready' } } }, undefined, null, 620)
+        h.service.onTurnEndMarker('worker')
+        if (late) register()
+        await settle()
+        expect(h.sent).toHaveLength(1)
+        expect(h.sent[0].text).toContain('Combined answer')
+        expect(h.store.sessionReceipts.listUnsettled()).toHaveLength(0)
+    })
+
+    it.each(['registered', 'unregistered', 'legacy', 'human'])('never forwards a mixed native reply (%s second caller)', async mode => {
+        const h = makeHarness()
+        for (const id of ['home', 'other', 'worker']) session(h, id)
+        const secondId = mode === 'human' ? 'web-1' : 'ping-peer-b'
+        const other = mode === 'human' || mode === 'legacy' ? undefined : 'other'
+        for (const [id, owner] of [['ping-peer-a', 'home'], [secondId, other]] as const) {
+            h.store.messages.addMessage('worker', {
+                role: 'user', content: { type: 'text', text: id }, meta: { peerCallerSessionId: owner }
+            }, id, null, 500)
+        }
+        h.service.register('worker', { ...request(), taskLocalId: 'ping-peer-a' })
+        if (mode === 'registered') h.service.register('worker', { ...request('other'), taskLocalId: secondId })
+        h.store.recordMessagesConsumed('worker', ['ping-peer-a', secondId], 600, 'default')
+        h.store.messages.addMessage('worker', { role: 'agent', content: { type: 'text', text: 'Mixed answer' } }, undefined, null, 610)
+        h.service.onTurnEndMarker('worker')
+        await settle()
+        expect(h.sent).toHaveLength(mode === 'registered' ? 2 : 1)
+        expect(h.sent.some(row => row.text.includes('Mixed answer'))).toBe(false)
+        expect(h.sent.every(row => row.text.includes('different callers'))).toBe(true)
+        expect(h.store.sessionReceipts.recipientsForTask('worker', 'ping-peer-a')).toContain('home')
+    })
+
+    it('recognizes distinct callers even for two separate ACKs in the same millisecond', async () => {
+        const h = makeHarness()
+        for (const id of ['home', 'other', 'worker']) session(h, id)
+        for (const [id, owner] of [['ping-peer-a', 'home'], ['ping-peer-b', 'other']]) {
+            h.store.messages.addMessage('worker', {
+                role: 'user', content: { type: 'text', text: id }, meta: { peerCallerSessionId: owner }
+            }, id, null, 500)
+            h.service.register('worker', { ...request(owner), taskLocalId: id })
+            h.store.recordMessagesConsumed('worker', [id], 600, 'default')
+        }
+        h.store.messages.addMessage('worker', { role: 'agent', content: { type: 'text', text: 'B only' } }, undefined, null, 610)
+        h.service.onTurnEndMarker('worker')
+        await settle()
+        expect(h.sent.filter(row => row.text.includes('B only')).map(row => row.sessionId)).toEqual(['other'])
+    })
+
     it.each(['late', 'none'])('separates a steer from another sender with %s registration', async mode => {
         const h = makeHarness()
         for (const id of ['home', 'other', 'worker']) session(h, id)
@@ -1230,6 +1294,27 @@ describe('SessionReceiptService across a hub restart', () => {
         await settle()
         expect(second.sent).toEqual([])
         expect(second.service.watchedChildrenOf('home')).toEqual([])
+        second.store.close()
+    })
+
+    it('recovers delivery proof from the native history after clear, dedup and a cold restart', () => {
+        const dbPath = restartableDir()
+        const first = makeHarness({ dbPath })
+        for (const id of ['home', 'worker', 'current', 'history']) session(first, id)
+        const receipt = first.service.register('worker', request())
+        const localId = buildSessionReceiptMessageLocalId(receipt.id)
+        first.store.sessionReceipts.claim(receipt.id)
+        first.store.messages.addMessage('home', { role: 'user', content: { type: 'text', text: 'done' } }, localId)
+        first.store.messages.markMessagesInvoked('home', [localId], first.now())
+        first.store.messages.mergeSessionMessages('home', 'history')
+        first.store.sessionReceipts.transfer('home', 'history', 'current')
+        first.store.sessionRedirects.record('home', 'history', 'default', { messageTargetId: 'current' })
+        first.store.sessions.deleteSession('home', 'default')
+        first.store.close()
+
+        const second = makeHarness({ dbPath, load: true })
+        expect(second.store.sessionReceipts.get(receipt.id)?.state).toBe('delivered')
+        expect(second.sent).toEqual([])
         second.store.close()
     })
 

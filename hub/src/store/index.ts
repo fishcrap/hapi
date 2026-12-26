@@ -8,7 +8,7 @@ import { MessageStore } from './messageStore'
 import { addMessage } from './messages'
 import { resolveMessageTargetChain } from './messageTarget'
 import { decodeMessageContent, encodeMessageContent } from './contentCodec'
-import { isObject } from '@hapi/protocol'
+import { isObject, peerBatchOwner } from '@hapi/protocol'
 import { isUserInputMessage } from './sessionUserActivity'
 import { clearCachedStatements } from './statementCache'
 import { backfillLastUserMessageAt } from './sessionUserActivity'
@@ -146,6 +146,7 @@ export class Store {
         this.db.exec('PRAGMA foreign_keys = ON')
         this.db.exec('PRAGMA busy_timeout = 5000')
         this.initSchema()
+        this.ensureSessionMessageTargets()
         // Only in-flight usage scans need to distinguish display-order changes
         // from transcript rewrites. Valid persisted cursors move with append epochs.
         this.db.exec(`
@@ -210,23 +211,39 @@ export class Store {
             const pending = localIds.length === 0
                 ? []
                 : this.db.prepare(
-                    `SELECT id, content FROM messages
+                    `SELECT id, local_id, content FROM messages
                      WHERE session_id = ? AND local_id IN (${placeholders})
-                       AND invoked_at IS NULL`
-                ).all(sessionId, ...localIds) as Array<{ id: string; content: string | Uint8Array }>
+                       AND invoked_at IS NULL ORDER BY seq`
+                ).all(sessionId, ...localIds) as Array<{ id: string; local_id: string; content: string | Uint8Array }>
             let operatorPrompts = 0
+            const prompts = []
+            const owners = new Set<string | null>()
             for (const row of pending) {
                 const content = decodeMessageContent(row.content)
                 if (isUserInputMessage(content)) operatorPrompts++
-                // Only a successful runner ACK proves that this prompt joined the current
-                // turn. Store that fact with the message, even if its receipt is registered
-                // after the ACK. Replays never change already-invoked rows.
-                if (options?.steered && options.agentDelivered !== false && isObject(content) && content.role === 'user') {
-                    const meta = isObject(content.meta) ? content.meta : {}
-                    const encoded = encodeMessageContent({ ...content, meta: { ...meta, hapiTurnContinuation: true } })
-                    this.db.prepare('UPDATE messages SET content = ? WHERE session_id = ? AND id = ?')
-                        .run(encoded, sessionId, row.id)
-                }
+                if (!isObject(content) || content.role !== 'user' || options?.agentDelivered === false) continue
+                const meta = isObject(content.meta) ? content.meta : {}
+                owners.add(peerBatchOwner(row.local_id, typeof meta.peerCallerSessionId === 'string' ? meta.peerCallerSessionId : undefined))
+                prompts.push({ id: row.id, content, meta })
+            }
+            // Older runners can acknowledge a mixed batch as one native turn.
+            // Its answer cannot be attributed safely to *any* of the callers.
+            // Stamp only newly consumed rows so replay cannot rewrite ownership.
+            const mixed = owners.size > 1
+            // Within one known caller's native batch the first prompt opens
+            // the turn and the rest continue it. Use transcript sequence, not
+            // the runner's ACK order, so all receipts share the final row.
+            const peerBatch = !mixed && prompts.length > 1 && !owners.has(null)
+            for (const [index, { id, content, meta }] of prompts.entries()) {
+                const continuation = options?.steered || (peerBatch && index > 0)
+                if (!mixed && !continuation) continue
+                const encoded = encodeMessageContent({ ...content, meta: {
+                    ...meta,
+                    ...(continuation ? { hapiTurnContinuation: true } : {}),
+                    ...(mixed ? { hapiMixedPeerBatch: true } : {})
+                } })
+                this.db.prepare('UPDATE messages SET content = ? WHERE session_id = ? AND id = ?')
+                    .run(encoded, sessionId, id)
             }
             const changes = this.messages.markMessagesInvoked(sessionId, localIds, invokedAt, options)
             if (changes > 0) {
@@ -330,21 +347,24 @@ export class Store {
         })()
     }
 
-    /** Durable delivery gate for a preallocated replacement owned by an unfinished clear. */
+    /** Only successfully released replacements may receive traffic or be resumed. */
     isOpenCodeClearDeliveryGated(sessionId: string): boolean {
-        const target = this.db.prepare('SELECT namespace FROM sessions WHERE id = ?')
-            .get(sessionId) as { namespace: string } | undefined
-        if (!target) return false
-        const rows = this.db.prepare('SELECT metadata FROM sessions WHERE namespace = ? AND metadata IS NOT NULL')
-            .all(target.namespace) as Array<{ metadata: string }>
-        return rows.some((row) => {
+        // Check the stub itself too: an aborted operation can already have
+        // been replaced on the source. Avoid decoding unrelated session rows.
+        const rows = this.db.prepare(`
+            SELECT id, metadata FROM sessions
+            WHERE namespace = (SELECT namespace FROM sessions WHERE id = ?)
+              AND metadata IS NOT NULL AND (id = ? OR instr(metadata, '"opencodeClearOperation"') > 0)
+        `).all(sessionId, sessionId) as Array<{ id: string; metadata: string }>
+        return rows.some(row => {
             try {
-                const operation = (JSON.parse(row.metadata) as {
+                const metadata = JSON.parse(row.metadata) as {
+                    opencodeClearAborted?: boolean
                     opencodeClearOperation?: { replacementSessionId?: string; state?: string }
-                }).opencodeClearOperation
-                return operation?.replacementSessionId === sessionId
-                    && operation.state !== 'completed'
-                    && operation.state !== 'aborted'
+                }
+                if (row.id === sessionId && metadata.opencodeClearAborted) return true
+                const operation = metadata.opencodeClearOperation
+                return operation?.replacementSessionId === sessionId && operation.state !== 'completed'
             } catch {
                 return false
             }
@@ -371,7 +391,17 @@ export class Store {
                 return { result: 'version-mismatch' as const }
             }
             const result = this.sessions.updateSessionMetadata(sessionId, metadata, expectedVersion, namespace, { touchUpdatedAt: false })
-            if (result.result === 'success') this.messages.moveUninvokedMessages(replacementSessionId, sessionId)
+            if (result.result === 'success') {
+                const replacement = this.sessions.getSessionByNamespace(replacementSessionId, namespace)
+                if (replacement && replacement.tag === 'opencode-clear-replacement:' + replacementSessionId
+                    && isObject(replacement.metadata)) {
+                    const retired = this.sessions.updateSessionMetadata(replacementSessionId, {
+                        ...replacement.metadata, opencodeClearAborted: true
+                    }, replacement.metadataVersion, namespace, { touchUpdatedAt: false })
+                    if (retired.result !== 'success') throw new Error('Failed to retire aborted OpenCode replacement')
+                }
+                this.messages.moveUninvokedMessages(replacementSessionId, sessionId)
+            }
             return result
         })()
     }
@@ -1634,6 +1664,19 @@ export class Store {
      */
     private migrateFromV38ToV39(): void {
         this.db.exec(SESSION_RECEIPTS_TABLE_SQL)
+    }
+
+    /** Additive, like the local message index. Keep upstream's version slots
+     * free and let older readers continue to follow native history via new_id. */
+    private ensureSessionMessageTargets(): void {
+        const columns = this.db.prepare('PRAGMA table_info(session_redirects)').all() as Array<{ name: string }>
+        if (!columns.some(column => column.name === 'message_target_id')) {
+            this.db.exec('ALTER TABLE session_redirects ADD COLUMN message_target_id TEXT')
+        }
+        this.db.exec(`
+            CREATE INDEX IF NOT EXISTS idx_session_redirects_message_target
+                ON session_redirects(namespace, message_target_id) WHERE message_target_id IS NOT NULL
+        `)
     }
 
     private ensureUsageScanParserVersion(): void {

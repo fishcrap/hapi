@@ -470,6 +470,39 @@ describe('SyncEngine: receipts over the real session cache', () => {
         expect(h.store.sessionReceipts.get(receipt.id)?.state).toBe('delivered')
     })
 
+    it.each([true, false])('retains the caller of a pre-clear steer after native dedup, second receipt: %s', async second => {
+        const h = realCacheHarness()
+        h.addSession('current')
+        h.addSession('history')
+        h.addSession('worker')
+        h.addSession('old', { active: false })
+        const service = h.engine.sessionReceipts
+        for (const [id, at] of [['original', 100], ['correction', 200]] as const) {
+            h.store.messages.addMessage('worker', {
+                role: 'user', content: { type: 'text', text: id }, meta: { peerCallerSessionId: 'old' }
+            }, id, null, at)
+            if (id === 'original' || second) {
+                service.register('worker', { parentSessionId: 'old', taskLocalId: id, kind: 'turn_end' })
+            }
+            h.store.recordMessagesConsumed('worker', [id], at, 'default', { steered: id === 'correction' })
+            h.store.messages.addMessage('worker', {
+                role: 'agent', content: { type: 'text', text: id === 'original' ? 'Interim' : 'Final result' }
+            }, undefined, null, at + 1)
+        }
+        const old = h.sessionCache.getSession('old')!
+        h.store.sessions.updateSessionMetadata('old', {
+            ...old.metadata, supersededBySessionId: 'current'
+        }, old.metadataVersion, 'default')
+        h.sessionCache.refreshSession('old')
+        await h.sessionCache.mergeSessions('old', 'history', 'default')
+        service.onTurnEndMarker('worker')
+        await settle()
+        expect(h.texts('current')).toHaveLength(1)
+        expect(h.texts('current')[0]).toContain('Final result')
+        expect(h.texts('history')).toHaveLength(0)
+        expect(h.store.sessionReceipts.listUnsettled()).toHaveLength(0)
+    })
+
     it('coalesces an original request and a correction from the replacement leader', async () => {
         const h = harness()
         h.addSession('old', { active: false, metadata: { supersededBySessionId: 'current' } })

@@ -600,7 +600,7 @@ describe('cli lazy session creation', () => {
                 id: sessionId,
                 ...(adopt ? { adopt: true } : {}),
                 tag: 'group-tag',
-                metadata: { path: '/tmp/project', host: 'h', groupLeaderId: 'forged-leader' }
+                metadata: { path: '/tmp/project', host: 'h', groupLeaderId: 'forged-leader', opencodeClearAborted: true }
             })
         })
 

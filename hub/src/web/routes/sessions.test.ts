@@ -2668,8 +2668,11 @@ describe('sessions routes', () => {
 
     it('searches message content only through the explicit content endpoint', async () => {
         const session = createSession({ id: 'content-session' })
+        const abandoned = createSession({ id: 'abandoned', metadata: {
+            path: '/tmp', host: 'h', flavor: 'opencode', opencodeClearAborted: true
+        } })
         const engine = {
-            getSessionsByNamespace: () => [session],
+            getSessionsByNamespace: () => [session, abandoned],
             getFutureScheduledMessageCounts: (ids: string[]) => new Map(ids.map((id) => [id, 0])),
             getNextScheduledAtBySessionIds: (ids: string[]) => new Map(ids.map((id) => [id, null])),
             getPrimaryAttachedJobsBySessionIds: () => new Map(),
@@ -2709,7 +2712,7 @@ describe('sessions routes', () => {
             body: JSON.stringify({
                 query: 'needle',
                 limit: 7,
-                sessionIds: [session.id, 'unknown-session', session.id]
+                sessionIds: [session.id, 'unknown-session', session.id, abandoned.id]
             })
         })
         expect(response.status).toBe(200)
@@ -3100,7 +3103,7 @@ describe('sessions routes', () => {
             id: 'member-active',
             active: true,
             updatedAt: 20,
-            metadata: { path: '/tmp/a', host: 'h', groupLeaderId: 'first' }
+            metadata: { path: '/tmp/a', host: 'h', name: 'lookup active', groupLeaderId: 'first' }
         })
         const inactiveMember = createSession({
             id: 'member-inactive',
@@ -3116,20 +3119,25 @@ describe('sessions routes', () => {
         })
         const reserved = createSession({
             id: 'reserved', active: false, updatedAt: 99,
-            metadata: { path: '/tmp', host: 'h', flavor: 'opencode', groupLeaderId: 'leader-1' }
+            metadata: { path: '/tmp', host: 'h', flavor: 'opencode', name: 'lookup pending', groupLeaderId: 'leader-1' }
+        })
+        const abandoned = createSession({
+            id: 'abandoned', active: false, updatedAt: 100,
+            metadata: { path: '/tmp', host: 'h', flavor: 'opencode', name: 'lookup aborted',
+                groupLeaderId: 'leader-1', opencodeClearAborted: true }
         })
         const clearing = createSession({
             id: 'clearing', active: true, metadata: { path: '/tmp', host: 'h', flavor: 'opencode',
                 opencodeClearOperation: { state: 'reserved', replacementSessionId: 'reserved', updatedAt: 10 } }
         })
         const engine = {
-            getSessionsByNamespace: () => [leader, unrelatedNew, otherGroupMember, activeMember, inactiveMember, first, second, reserved, clearing],
+            getSessionsByNamespace: () => [leader, unrelatedNew, otherGroupMember, activeMember, inactiveMember, first, second, reserved, abandoned, clearing],
             getFutureScheduledMessageCounts: (ids: string[]) => new Map(ids.map((id) => [id, 0])),
             getNextScheduledAtBySessionIds: (_ids: string[]) => new Map<string, number>(),
             getPrimaryAttachedJobsBySessionIds: () => new Map(),
             allocateAttachedJobVersion: () => Date.now(),
-            resolveSessionAccess: (id: string, namespace: string, opts?: { followRedirects?: boolean }) =>
-                id === 'merged-away' && namespace === 'default' && opts?.followRedirects
+            resolveSessionAccess: (id: string, namespace: string, opts?: { followRedirects?: boolean | 'messages' }) =>
+                id === 'merged-away' && namespace === 'default' && opts?.followRedirects === 'messages'
                     ? { ok: true as const, sessionId: leader.id, session: leader }
                     : { ok: false as const, reason: 'not-found' as const }
         } as unknown as Partial<SyncEngine>
@@ -3143,9 +3151,22 @@ describe('sessions routes', () => {
 
         const activeOnly = await app.request('/api/sessions?limit=1&order=updatedAt&active=true&groupLeaderId=leader-1')
         expect(activeOnly.status).toBe(200)
-        const scoped = await activeOnly.json() as { sessions: Array<{ id: string; metadata: { groupLeaderId: string } }> }
+        type PeerList = { groupMembersResolved?: boolean; sessions: Array<{ id: string; metadata?: { groupLeaderId?: string } }> }
+        const scoped = await activeOnly.json() as PeerList
+        expect(scoped.groupMembersResolved).toBe(true)
         expect(scoped.sessions.map(s => s.id)).toEqual(['member-active'])
-        expect(scoped.sessions[0]?.metadata.groupLeaderId).toBe('leader-1')
+        expect(scoped.sessions[0]?.metadata?.groupLeaderId).toBe('leader-1')
+        expect(activeMember.metadata?.groupLeaderId).toBe('first')
+
+        const plain = await (await app.request('/api/sessions?order=updatedAt')).json() as PeerList
+        expect(plain.sessions.find(row => row.id === activeMember.id)?.metadata?.groupLeaderId).toBe(leader.id)
+        expect(plain.sessions.map(row => row.id)).not.toContain(reserved.id)
+        expect(plain.sessions.map(row => row.id)).not.toContain(abandoned.id)
+        const found = await (await app.request('/api/sessions/search', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ q: 'lookup' })
+        })).json() as PeerList
+        expect(found.sessions.map(row => row.id)).toEqual([activeMember.id])
+        expect(found.sessions[0]?.metadata?.groupLeaderId).toBe(leader.id)
         expect(activeMember.metadata?.groupLeaderId).toBe('first')
 
         const allMembers = await app.request('/api/sessions?limit=2&order=updatedAt&groupLeaderId=leader-1')
