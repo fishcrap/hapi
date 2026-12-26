@@ -1,0 +1,25 @@
+hub/src/sync/syncEngine.ts
+  s_10b42f9da99ebe::t_ab1cad366362d0 3171-3172
+hub/src/store/messages.ts
+  s_10b42f9da99ebe::t_ab1cad366362d0 675-678,700-705
+hub/src/sync/syncEngine.derivedWork.test.ts
+  s_10b42f9da99ebe::t_d2bb7f691c7317 79-105
+hub/src/store/getLiveToolWork.test.ts
+  s_10b42f9da99ebe::t_d2bb7f691c7317 114-137
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.3",
+  "base_commit_sha": "55cb6ef707c3f7578e262e611d7f23d9a4c38426",
+  "prompts": {},
+  "sessions": {
+    "s_10b42f9da99ebe": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2139f-5c24-7193-b77a-a63e9f2915fe",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Xujie Shen <shenxujie.sxj@antgroup.com>"
+    }
+  }
+}

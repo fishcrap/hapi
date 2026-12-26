@@ -1,0 +1,27 @@
+web/src/components/SessionRowSummary.tsx
+  s_10b42f9da99ebe::t_ab1cad366362d0 280-289,421,451-453,566
+web/src/components/SessionRowSummary.density.test.tsx
+  s_10b42f9da99ebe::t_d2bb7f691c7317 37-96
+web/src/components/SessionList.row-density.test.tsx
+  s_10b42f9da99ebe::t_d2bb7f691c7317 137-138
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.3",
+  "base_commit_sha": "ae47b3d532826b10c46f2749710795944e51f27c",
+  "prompts": {},
+  "sessions": {
+    "s_10b42f9da99ebe": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2139f-5c24-7193-b77a-a63e9f2915fe",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Xujie Shen <shenxujie.sxj@antgroup.com>"
+    }
+  },
+  "trace_turns": {
+    "t_ab1cad366362d0": 192,
+    "t_d2bb7f691c7317": 192
+  }
+}

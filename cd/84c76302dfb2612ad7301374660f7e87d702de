@@ -1,0 +1,148 @@
+web/src/lib/locales/zh-CN.ts
+  s_10b42f9da99ebe::t_a187020320740a 46-49
+web/src/components/ToolCard/ToolCard.tsx
+  s_10b42f9da99ebe::t_c29cc8a21ef110 7,315,449-457,606
+web/src/router.tsx
+  s_10b42f9da99ebe::t_a187020320740a 476-477,985-986
+e2e/history-load.spec.ts
+  s_10b42f9da99ebe::t_eef4cf878c9409 24,26,38-60,786,789,792
+web/src/components/SessionChat.tsx
+  s_10b42f9da99ebe::t_7deb0287299ad3 70,1917,1931-1940,2514,2516
+  s_10b42f9da99ebe::t_a187020320740a 81,690-693,2528-2529
+web/src/chat/toolGroups.ts
+  s_10b42f9da99ebe::t_7deb0287299ad3 379,385-407,411,417-418
+shared/src/apiTypes.ts
+  s_10b42f9da99ebe::t_f4db6c868b2930 182-183
+web/src/components/ToolCard/HistoryCommand.tsx
+  s_10b42f9da99ebe::t_c29cc8a21ef110 1-48,56-57,59-60
+  s_10b42f9da99ebe::t_c0c90a4a175ed0 49-55,58
+web/src/components/ToolCard/toolDetailDuration.test.tsx
+  s_10b42f9da99ebe::t_c0c90a4a175ed0 179-198,219
+  s_10b42f9da99ebe::t_d5b0e3f96737d8 8,141-152
+  s_10b42f9da99ebe::t_9cd8c9f89e835c 1,5-7,153-178,199-218
+web/src/lib/message-window-store.test.ts
+  s_10b42f9da99ebe::t_40a5e3571a05d7 470,808,2906-2939,2963-2985
+  s_10b42f9da99ebe::t_42c811e2d6432a 18,3919-3986
+  s_10b42f9da99ebe::t_a187020320740a 523,532,707,804,908,933,990,1487,1546,2475,2505,2532,2568,2608
+  s_10b42f9da99ebe::t_299849e443159b 833,873
+  s_10b42f9da99ebe::t_7deb0287299ad3 436,448-451,457-464,469,471-473,725-727,770,835,845,863-869,871,874-875,877,881-885,952,1230,3885-3918
+  s_10b42f9da99ebe::t_c0c90a4a175ed0 2940-2962
+  s_10b42f9da99ebe::t_e81b41e6d5cdae 2986
+web/src/lib/locales/ja.ts
+  s_10b42f9da99ebe::t_a187020320740a 46-49
+web/src/components/ToolCard/views/_results.tsx
+  s_10b42f9da99ebe::t_f20ac96e905188 569,572,588
+  s_10b42f9da99ebe::t_d5b0e3f96737d8 567-568,570-571,573,582-583
+web/src/api/client.ts
+  s_10b42f9da99ebe::t_f4db6c868b2930 676-682,704,706-707
+  s_10b42f9da99ebe::t_a187020320740a 265-278,683-687,699-700,733,736-740,742-743
+web/src/components/ToolCard/ToolGroupCard.tsx
+  s_10b42f9da99ebe::t_c29cc8a21ef110 7,434
+web/src/components/AssistantChat/chat-rerender.test.tsx
+  s_10b42f9da99ebe::t_7deb0287299ad3 1-383
+web/src/hooks/queries/useMessages.ts
+  s_10b42f9da99ebe::t_a187020320740a 10,13,19,36,78-85,175-179,229-232
+  s_10b42f9da99ebe::t_42c811e2d6432a 1,9,135-136,139-143
+  s_10b42f9da99ebe::t_eef4cf878c9409 137-138
+  s_10b42f9da99ebe::t_084177bc883947 144
+hub/src/web/routes/messages.test.ts
+  s_10b42f9da99ebe::t_f4db6c868b2930 9,29-30,86-87,574-600,609-610,634-664
+  s_10b42f9da99ebe::t_40a5e3571a05d7 611-633
+  s_10b42f9da99ebe::t_1dc1d22395c584 27,77-80,601-608
+  s_10b42f9da99ebe::t_1cacbe2ec8f493 665
+web/src/components/AssistantChat/context.tsx
+  s_10b42f9da99ebe::t_7deb0287299ad3 2,7,47-57,67-80,82-88,90
+web/src/components/AssistantChat/HappyThread.tsx
+  s_10b42f9da99ebe::t_a187020320740a 33,575-604,802-809,2896-2902,3077-3108,3155-3156,3159-3160
+  s_10b42f9da99ebe::t_c29cc8a21ef110 50-51,306,309-316,318,320,340,342-347
+  s_10b42f9da99ebe::t_7deb0287299ad3 18,96-121,2971-3017,3019
+web/e2e-fixtures/history-load-fixture.tsx
+  s_10b42f9da99ebe::t_eef4cf878c9409 111-112,138,364,436-444,493-494,520,589
+web/src/chat/toolGroups.test.ts
+  s_10b42f9da99ebe::t_7deb0287299ad3 763-937
+web/src/lib/locales/ru.ts
+  s_10b42f9da99ebe::t_a187020320740a 27-30
+web/src/components/AssistantChat/messages/ToolMessage.tsx
+  s_10b42f9da99ebe::t_9bc57d15b31c0c 422-423,483
+web/src/hooks/queries/useMessages.test.tsx
+  s_10b42f9da99ebe::t_a187020320740a 1,109-169
+  s_10b42f9da99ebe::t_eef4cf878c9409 50,59
+  s_10b42f9da99ebe::t_42c811e2d6432a 58,76,81-82
+  s_10b42f9da99ebe::t_19240272df54e2 170
+web/src/lib/assistant-runtime.ts
+  s_10b42f9da99ebe::t_7deb0287299ad3 370-412,416-419,423-424,432-435,437-442,445-451,540-575,579-582,585-586,604,606,608,1114-1120,1122,1135-1153,1155-1156,1178
+web/src/lib/stable-entries.ts
+  s_10b42f9da99ebe::t_7deb0287299ad3 1-34
+hub/src/web/routes/historyPreview.ts
+  s_10b42f9da99ebe::t_1dc1d22395c584 25,28,49,56
+  s_10b42f9da99ebe::t_f4db6c868b2930 1-24,26-27,29-48,50-55,57-67
+web/src/lib/message-window-store.supersede.test.ts
+  s_10b42f9da99ebe::t_a187020320740a 1-362
+hub/src/web/routes/messages.ts
+  s_10b42f9da99ebe::t_1dc1d22395c584 6,51-57
+  s_10b42f9da99ebe::t_f4db6c868b2930 38-41,47-50,58-69
+web/src/components/AssistantChat/HappyThread.mobile-scroll.test.tsx
+  s_10b42f9da99ebe::t_a187020320740a 1,6,1814-1821,1836,1838-1840,1889-1986
+  s_10b42f9da99ebe::t_0aa4e555227a64 1987
+web/src/components/AssistantChat/HappyThread.test.tsx
+  s_10b42f9da99ebe::t_c29cc8a21ef110 563-581
+web/src/lib/message-window-store.ts
+  s_10b42f9da99ebe::t_a187020320740a 3,60-66,99-116,169-188,194-205,466-467,513,699,1042-1045,1060-1065,1073,1078-1079,1081-1180,1221-1222,1228-1230,1238,1240-1244,1250,1255-1256,1345,1352,1459,1505,1557-1560,1633,1643,1677-1680,1787-1836,1839-1841,1849,1851,1855-1856,1920,1922,1933,2008-2011,2049-2051,2054,2195-2197,2204,2296-2299,2314-2315,2381-2382,2404-2405,2423,2484
+  s_10b42f9da99ebe::t_1040ef069dd04c 144,305,570,691,1016-1019,1355-1371,1541-1544,2409
+  s_10b42f9da99ebe::t_eef4cf878c9409 40
+  s_10b42f9da99ebe::t_42c811e2d6432a 189-193,1681,1860-1891,1916-1919,1921,1925-1929
+  s_10b42f9da99ebe::t_40a5e3571a05d7 1294,1298-1313,1316-1322,1324-1328,1418,1655-1656,1752-1753
+  s_10b42f9da99ebe::t_299849e443159b 1292
+  s_10b42f9da99ebe::t_c0c90a4a175ed0 1261-1265,1335-1339,1475
+web/src/lib/assistant-runtime.test.ts
+  s_10b42f9da99ebe::t_7deb0287299ad3 3-4,115-134,151-156,158-159,162,165-226,242-303
+hub/src/store/liveTailCache.test.ts
+  s_10b42f9da99ebe::t_40a5e3571a05d7 44-65
+hub/src/sync/syncEngine.ts
+  s_10b42f9da99ebe::t_f4db6c868b2930 808-815
+web/src/lib/message-window-store.load.test.ts
+  s_10b42f9da99ebe::t_a187020320740a 1-487
+hub/src/store/messageStore.ts
+  s_10b42f9da99ebe::t_f4db6c868b2930 77-108
+web/src/lib/locales/translations.test.ts
+  s_10b42f9da99ebe::t_a187020320740a 11-29
+web/src/lib/locales/en.ts
+  s_10b42f9da99ebe::t_a187020320740a 46-49
+bun.lock
+  s_10b42f9da99ebe::t_77ec13b62ad17a 16
+cli/package.json
+  s_10b42f9da99ebe::t_f3bb6e251e8c7c 3
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.2",
+  "base_commit_sha": "cd84c76302dfb2612ad7301374660f7e87d702de",
+  "prompts": {},
+  "sessions": {
+    "s_10b42f9da99ebe": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2139f-5c24-7193-b77a-a63e9f2915fe",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Xujie Shen <shenxujie.sxj@antgroup.com>"
+    }
+  },
+  "trace_turns": {
+    "t_1040ef069dd04c": 153,
+    "t_1dc1d22395c584": 153,
+    "t_299849e443159b": 153,
+    "t_40a5e3571a05d7": 153,
+    "t_42c811e2d6432a": 153,
+    "t_7deb0287299ad3": 153,
+    "t_9bc57d15b31c0c": 153,
+    "t_9cd8c9f89e835c": 153,
+    "t_a187020320740a": 153,
+    "t_c0c90a4a175ed0": 153,
+    "t_c29cc8a21ef110": 153,
+    "t_d5b0e3f96737d8": 153,
+    "t_eef4cf878c9409": 153,
+    "t_f20ac96e905188": 153,
+    "t_f4db6c868b2930": 153
+  }
+}

@@ -1,0 +1,334 @@
+hub/src/sync/sessionCache.nativeIdMergeRace.test.ts
+  s_10b42f9da99ebe::t_e7e042f34f8a14 37-65
+hub/src/sync/inputTranslation.test.ts
+  s_10b42f9da99ebe::t_ecd0277cd0e758 160,164-181
+cli/src/modules/pingPeer/replyVia.ts
+  s_10b42f9da99ebe::t_196dc996e6be60 13,128-129,131-135
+hub/src/web/routes/sessions.ts
+  s_10b42f9da99ebe::t_71c2f40ca577e9 325
+  s_10b42f9da99ebe::t_bb49356ad9451d 2011
+cli/src/codex/shared/projection.test.ts
+  s_10b42f9da99ebe::t_e92ded42ebc494 160-163
+  s_10b42f9da99ebe::t_597ee9956585f6 231-247
+  s_10b42f9da99ebe::t_325d5a460720f0 143-159,164-184
+hub/src/web/routes/localSessions/matchContentPrefix.test.ts
+  s_10b42f9da99ebe::t_1acaf07c5d0d1e 69-89
+hub/src/sync/sessionReceiptService.test.ts
+  s_10b42f9da99ebe::t_08a7df026d869d 794,799
+  s_10b42f9da99ebe::t_597ee9956585f6 968-974,977-985
+  s_10b42f9da99ebe::t_c1b488c300afa4 895-916
+  s_10b42f9da99ebe::t_dd9ee774cc1eef 967,975-976
+  s_10b42f9da99ebe::t_e7e042f34f8a14 1295-1345
+  s_10b42f9da99ebe::t_ecd0277cd0e758 871-894,917-966
+  s_10b42f9da99ebe::t_1eb631e50cce91 776-793
+  s_10b42f9da99ebe::t_e6550e6c812d43 795-798,800-870
+cli/src/modules/pingPeer/replyVia.test.ts
+  s_10b42f9da99ebe::t_4a96e558357e55 83-91
+cli/src/api/apiSession.ts
+  s_10b42f9da99ebe::t_5240caec69ea78 1289-1294,1312-1314,1320
+  s_10b42f9da99ebe::t_87a4dc28a19860 55,778
+hub/src/sync/eventPublisher.ts
+  s_10b42f9da99ebe::t_5dda6f1c8cdd21 11-12,22-23
+hub/src/sync/groupMemberWaitingNotice.test.ts
+  s_10b42f9da99ebe::t_a05dff391e1357 86,89-91,556-578
+  s_10b42f9da99ebe::t_016914bf0a18ff 455-457
+  s_10b42f9da99ebe::t_8daa74e97a693c 328-332,334,451,460
+  s_10b42f9da99ebe::t_e7891878379ed9 495-515,535-555,579
+  s_10b42f9da99ebe::t_2cba910628fe36 516-534
+  s_10b42f9da99ebe::t_e244512a1ef05f 580
+shared/src/socket.ts
+  s_10b42f9da99ebe::t_87a4dc28a19860 14-15
+hub/src/sync/messageService.test.ts
+  s_10b42f9da99ebe::t_8d10937df9d704 856,864
+  s_10b42f9da99ebe::t_e7e042f34f8a14 675-695
+hub/src/web/routes/localSessions/matchContentPrefix.ts
+  s_10b42f9da99ebe::t_1acaf07c5d0d1e 1-2,185-192
+hub/src/sync/sessionReceiptService.ts
+  s_10b42f9da99ebe::t_5003cdc1804f01 139
+  s_10b42f9da99ebe::t_e7e042f34f8a14 16,596-598
+  s_10b42f9da99ebe::t_61db7746e37a84 203-204,888-889,921
+  s_10b42f9da99ebe::t_a39162e7a3fd71 349-352
+  s_10b42f9da99ebe::t_2dc24d4989cbd2 501,559-581,583-586
+  s_10b42f9da99ebe::t_3289cf01323802 593,712,750
+  s_10b42f9da99ebe::t_196dc996e6be60 589-592,594-595,599-602,605-606,624,814
+  s_10b42f9da99ebe::t_28f254c01c3d37 582,587-588,607-614,804-813
+  s_10b42f9da99ebe::t_9e7057e47cc8c9 138
+  s_10b42f9da99ebe::t_5c1bce7c4bedc7 100,355,361,751,769,949-953,1024
+  s_10b42f9da99ebe::t_08a7df026d869d 198-199,205,259
+  s_10b42f9da99ebe::t_a557fa5ef8e280 815
+hub/src/store/messages.ts
+  s_10b42f9da99ebe::t_faefda9c397f36 9,2017-2059,2122
+  s_10b42f9da99ebe::t_1acaf07c5d0d1e 2003-2010
+  s_10b42f9da99ebe::t_3289cf01323802 1634-1643,1686-1687,1690,1783,1786-1787,1789-1790,1792-1793
+  s_10b42f9da99ebe::t_118c7237ae0373 2011-2016
+hub/src/store/messageTarget.ts
+  s_10b42f9da99ebe::t_e7e042f34f8a14 31-42
+hub/src/store/messageStore.ts
+  s_10b42f9da99ebe::t_8d10937df9d704 71,259-260,269-270,273-275,298-300,302-306,309-311
+  s_10b42f9da99ebe::t_a05dff391e1357 3,338-345,353-355
+  s_10b42f9da99ebe::t_a39162e7a3fd71 316,326-332,356-357
+  s_10b42f9da99ebe::t_5e89e29119c001 333-337,346-352
+  s_10b42f9da99ebe::t_98168ec04c9772 5,249-258
+  s_10b42f9da99ebe::t_87a4dc28a19860 261-268,271-272,276-297,301,307-308
+  s_10b42f9da99ebe::t_faefda9c397f36 21,312-315
+  s_10b42f9da99ebe::t_cd40801796ac2c 317
+hub/src/sync/opencodeClear.test.ts
+  s_10b42f9da99ebe::t_7be97f4c79bb46 265,275,286
+  s_10b42f9da99ebe::t_e7891878379ed9 97-100,104-180,232-233,240
+  s_10b42f9da99ebe::t_ecd0277cd0e758 79-96
+  s_10b42f9da99ebe::t_73ce9b0ff7ec94 2-4,9,47-77,181-231,234-239,241-248,266-274,276-285,287-305,307-333
+  s_10b42f9da99ebe::t_1ba2df976f7cb3 249-264
+  s_10b42f9da99ebe::t_2dc24d4989cbd2 306
+  s_10b42f9da99ebe::t_3289cf01323802 101-103
+hub/src/socket/handlers/cli/sessionHandlers.ts
+  s_10b42f9da99ebe::t_dd9ee774cc1eef 221
+  s_10b42f9da99ebe::t_87a4dc28a19860 392-405,412
+  s_10b42f9da99ebe::t_9e7057e47cc8c9 2,222-225
+  s_10b42f9da99ebe::t_5003cdc1804f01 612,634,699
+cli/src/modules/pingPeer/pingPeer.ts
+  s_10b42f9da99ebe::t_196dc996e6be60 1177,1296,1567,1570,1573-1574,1576-1583,1585-1589,1627-1630,1658-1660,1685
+  s_10b42f9da99ebe::t_08a7df026d869d 1638
+  s_10b42f9da99ebe::t_96417f40edb30e 1566,1568-1569,1571-1572,1575,1584,1590-1595,1601-1605,1610,1614,1617,1619,1623,1665
+  s_10b42f9da99ebe::t_9e7057e47cc8c9 1671
+  s_10b42f9da99ebe::t_5003cdc1804f01 1297
+  s_10b42f9da99ebe::t_d845601f4bbda2 1631
+cli/src/modules/pingPeer/sessionReceipt.ts
+  s_10b42f9da99ebe::t_196dc996e6be60 32,118-120
+hub/src/web/routes/codexDesktop.test.ts
+  s_10b42f9da99ebe::t_8d10937df9d704 1242-1281
+  s_10b42f9da99ebe::t_e92ded42ebc494 1308-1341
+  s_10b42f9da99ebe::t_fe8acffa445415 9,11,1205-1241,1282-1305
+  s_10b42f9da99ebe::t_ace2f8f4813245 1200-1201
+  s_10b42f9da99ebe::t_af89df1b95199d 1129,1155-1161,1163,1166,1172,1176,1180-1188,1198-1199,1202-1204,1306-1307,1342-1368
+  s_10b42f9da99ebe::t_d5dcc50b9606b1 1130-1154,1162,1164-1165,1167-1171,1173-1175,1177-1179,1189-1197,1369-1371,1389
+  s_10b42f9da99ebe::t_3aa939d93fb90a 1440-1441,3286-3287
+  s_10b42f9da99ebe::t_5d5279dd4727a9 15,1046-1067,1069-1098,1103-1128,1372-1388
+  s_10b42f9da99ebe::t_48d1dd1b90423e 1068,1099-1102
+  s_10b42f9da99ebe::t_277e74addfe1be 1390
+shared/src/sessionReceipts.ts
+  s_10b42f9da99ebe::t_9e7057e47cc8c9 114
+hub/src/sync/groupMemberWaitingNotice.ts
+  s_10b42f9da99ebe::t_2cba910628fe36 16,100-108,144,168,225,230,233,246-250,253,255,257-264,267,307,311,329,354
+  s_10b42f9da99ebe::t_a05dff391e1357 78,91,291,337
+  s_10b42f9da99ebe::t_08a7df026d869d 1
+  s_10b42f9da99ebe::t_a39162e7a3fd71 137,146-148,170,268-270
+  s_10b42f9da99ebe::t_5e89e29119c001 15,18-19
+  s_10b42f9da99ebe::t_60d20fe616e280 271
+hub/src/store/sessionReceipts.ts
+  s_10b42f9da99ebe::t_3aa939d93fb90a 424,433
+  s_10b42f9da99ebe::t_e7e042f34f8a14 136-153,412
+  s_10b42f9da99ebe::t_2dc24d4989cbd2 392-398
+  s_10b42f9da99ebe::t_4b9cdea8075a11 418-423,425-432,434-442,445
+  s_10b42f9da99ebe::t_5c1bce7c4bedc7 117-135,154-163
+  s_10b42f9da99ebe::t_28f254c01c3d37 399-411,413-417,449
+hub/src/sync/sessionCache-merge-groups.test.ts
+  s_10b42f9da99ebe::t_e7891878379ed9 192-225,261
+  s_10b42f9da99ebe::t_8daa74e97a693c 47-94,113-123,238-260
+  s_10b42f9da99ebe::t_2d339b18057747 179-191
+  s_10b42f9da99ebe::t_1ba2df976f7cb3 95-112
+  s_10b42f9da99ebe::t_d37bec75fe9a3d 262
+cli/src/api/apiSession.test.ts
+  s_10b42f9da99ebe::t_e92ded42ebc494 2159-2177
+  s_10b42f9da99ebe::t_597ee9956585f6 265-284
+cli/src/modules/pingPeer/peerReply.test.ts
+  s_10b42f9da99ebe::t_1eb631e50cce91 142,186-199,222-223
+  s_10b42f9da99ebe::t_4a96e558357e55 15-16,56-59,200-221
+  s_10b42f9da99ebe::t_08a7df026d869d 26,55,135-141
+  s_10b42f9da99ebe::t_597ee9956585f6 19,149-150
+  s_10b42f9da99ebe::t_44fe577be7e215 143
+cli/src/codex/shared/queue.ts
+  s_10b42f9da99ebe::t_325d5a460720f0 5,203-207
+  s_10b42f9da99ebe::t_5240caec69ea78 189,210-213,217-219,224-225,230-232,520,550,742-744,752
+  s_10b42f9da99ebe::t_597ee9956585f6 740
+  s_10b42f9da99ebe::t_61db7746e37a84 214-216,286-287,754-755
+  s_10b42f9da99ebe::t_9afe902cf6205c 208,638-644,647-668,673
+  s_10b42f9da99ebe::t_74f3a940708457 209
+hub/src/web/routes/codexExtras.ts
+  s_10b42f9da99ebe::t_2d339b18057747 801
+  s_10b42f9da99ebe::t_38242e17e8b19d 839-840,846,848-851,855,857,859,861,863,866,875,899,913-915,922-924,926-929,931-932,939-944,955-962,964
+  s_10b42f9da99ebe::t_98168ec04c9772 864,900-902,963
+  s_10b42f9da99ebe::t_348ddad456ddff 5-7,813-833
+  s_10b42f9da99ebe::t_3aa939d93fb90a 1008-1009,1015-1021,1023-1041,1050-1051,1053,1055-1058
+  s_10b42f9da99ebe::t_87a4dc28a19860 1044
+  s_10b42f9da99ebe::t_4b9cdea8075a11 844-845,847,865,867
+  s_10b42f9da99ebe::t_1acaf07c5d0d1e 946-954,1010-1013
+  s_10b42f9da99ebe::t_485f8b0e81b0e8 834-838,841-843,852-854,856,858,860,862,896-898,903-912,920-921,937-938
+  s_10b42f9da99ebe::t_8d10937df9d704 916-919,925,930,933-936,945,1007,1042-1043,1045-1047,1064-1067,1071
+  s_10b42f9da99ebe::t_f61dbf69f122a0 965
+hub/src/sync/messageService.ts
+  s_10b42f9da99ebe::t_5003cdc1804f01 251-254
+  s_10b42f9da99ebe::t_2dc24d4989cbd2 1117
+  s_10b42f9da99ebe::t_1acaf07c5d0d1e 24,91
+  s_10b42f9da99ebe::t_5c1bce7c4bedc7 1015,1084,1138
+  s_10b42f9da99ebe::t_a05dff391e1357 1014,1083,1123
+  s_10b42f9da99ebe::t_e7e042f34f8a14 669-675,678-680,685-686,713-714,801-802
+  s_10b42f9da99ebe::t_9aca50eff54a68 619,621,643
+  s_10b42f9da99ebe::t_3289cf01323802 615-618,620,622,640-642,644-647
+  s_10b42f9da99ebe::t_8d10937df9d704 676-677
+  s_10b42f9da99ebe::t_118c7237ae0373 1020-1021,1032,1044,1090,1139-1140
+cli/src/codex/shared/root.ts
+  s_10b42f9da99ebe::t_325d5a460720f0 314-315
+hub/src/store/index.ts
+  s_10b42f9da99ebe::t_61db7746e37a84 233,238-239,241,245-247,249,257,290-291
+  s_10b42f9da99ebe::t_dd9ee774cc1eef 292,341-343,345
+  s_10b42f9da99ebe::t_9e7057e47cc8c9 333-340,344,346-348
+  s_10b42f9da99ebe::t_5003cdc1804f01 224-225,236,240,258-266,271,277,279-284,293-295,298-300,327-328
+  s_10b42f9da99ebe::t_7be97f4c79bb46 518,525,527,534-536,539-543,546
+  s_10b42f9da99ebe::t_faefda9c397f36 11,440,448-450,454-457,463,621
+  s_10b42f9da99ebe::t_118c7237ae0373 8,153-160,402-419,428-429,432
+  s_10b42f9da99ebe::t_5ce4dd14c83177 13,15,196,476-483,493,505-517,519-524,526,528-531,533,649-651
+  s_10b42f9da99ebe::t_cee80a4a15e5c0 572-575,577-579,581,594,608
+  s_10b42f9da99ebe::t_e7e042f34f8a14 9,197-208,441-447,451-453,595-596,1928-1932
+  s_10b42f9da99ebe::t_3289cf01323802 458-462
+  s_10b42f9da99ebe::t_28f254c01c3d37 613-619,622-624
+  s_10b42f9da99ebe::t_5e89e29119c001 550-571,589,599-600,604,1927,1933-1939
+  s_10b42f9da99ebe::t_c1b488c300afa4 253,267-270,272-276,278
+  s_10b42f9da99ebe::t_1ba2df976f7cb3 537-538,544-545,547
+  s_10b42f9da99ebe::t_71c2f40ca577e9 484-492,494-504,582-587,590-593
+  s_10b42f9da99ebe::t_f64599516d16e6 420,548,576,580,597-598,601-603,605-607,609-612
+  s_10b42f9da99ebe::t_a05dff391e1357 708,840,1956,1962,1964
+  s_10b42f9da99ebe::t_5c1bce7c4bedc7 195,427,433-435
+  s_10b42f9da99ebe::t_a39162e7a3fd71 1961,1963
+  s_10b42f9da99ebe::t_a3fc64b20b8aa2 421,549
+hub/src/web/routes/sessionReceipts.ts
+  s_10b42f9da99ebe::t_28f254c01c3d37 71
+  s_10b42f9da99ebe::t_196dc996e6be60 47-57
+  s_10b42f9da99ebe::t_2dc24d4989cbd2 1,17-18,29-41,44-46,59-65,67-69
+  s_10b42f9da99ebe::t_a6d7abf3dae32d 6,19-28
+hub/src/store/sessionStore.ts
+  s_10b42f9da99ebe::t_f64599516d16e6 36-37,45-68,73,79,82-103
+  s_10b42f9da99ebe::t_2d339b18057747 69-70,72,74-77
+  s_10b42f9da99ebe::t_71c2f40ca577e9 71,78,80-81
+  s_10b42f9da99ebe::t_f11c22e67368df 104
+cli/src/codex/shared/projection.ts
+  s_10b42f9da99ebe::t_5240caec69ea78 1,85,289-290,292-293,312-320
+  s_10b42f9da99ebe::t_87a4dc28a19860 59,173-177,296
+  s_10b42f9da99ebe::t_325d5a460720f0 58,60,87-88,291,493,495-499,505-506,537-547
+  s_10b42f9da99ebe::t_9b2dea774036cc 548
+cli/src/modules/pingPeer/sessionReceipt.test.ts
+  s_10b42f9da99ebe::t_4a96e558357e55 31-38
+hub/src/socket/handlers/cli/sessionHandlers.test.ts
+  s_10b42f9da99ebe::t_9e7057e47cc8c9 31-59,399
+  s_10b42f9da99ebe::t_e92ded42ebc494 5,362-398
+  s_10b42f9da99ebe::t_ce51e3e0cb799b 400
+hub/src/store/sessionRedirectStore.ts
+  s_10b42f9da99ebe::t_bb49356ad9451d 28,85,101-123
+hub/src/sync/syncEngine.ts
+  s_10b42f9da99ebe::t_118c7237ae0373 3308,3313
+  s_10b42f9da99ebe::t_5dda6f1c8cdd21 497-504,5948,5959,6183-6185
+  s_10b42f9da99ebe::t_bb49356ad9451d 5648
+  s_10b42f9da99ebe::t_dfbe0e513b9344 5657-5662
+  s_10b42f9da99ebe::t_f64599516d16e6 5664,5667-5671
+  s_10b42f9da99ebe::t_3aa939d93fb90a 5656
+  s_10b42f9da99ebe::t_28f254c01c3d37 5971,6159-6160
+  s_10b42f9da99ebe::t_faefda9c397f36 1884
+  s_10b42f9da99ebe::t_2d339b18057747 1888,1995-1997
+  s_10b42f9da99ebe::t_5ce4dd14c83177 193,6186,6354-6356,6448-6450,6770-6772,6774-6781
+  s_10b42f9da99ebe::t_5c1bce7c4bedc7 607,3288
+  s_10b42f9da99ebe::t_a05dff391e1357 3287
+  s_10b42f9da99ebe::t_71c2f40ca577e9 6282-6304,6306-6310,6313,6767-6769,6773
+hub/src/web/routes/sessionReceipts.test.ts
+  s_10b42f9da99ebe::t_a6d7abf3dae32d 25-27,104-122,127-128
+  s_10b42f9da99ebe::t_28f254c01c3d37 36
+  s_10b42f9da99ebe::t_016914bf0a18ff 57-71,80,82-83,85,90-103,129-130
+  s_10b42f9da99ebe::t_1eb631e50cce91 72-73,123-126
+  s_10b42f9da99ebe::t_4a96e558357e55 74-79
+  s_10b42f9da99ebe::t_ecd0277cd0e758 81,84,86-89
+cli/src/codex/shared/queue.batch.test.ts
+  s_10b42f9da99ebe::t_c1b488c300afa4 102-116
+  s_10b42f9da99ebe::t_e6550e6c812d43 117-147
+  s_10b42f9da99ebe::t_faf7a38b27bed0 148-176
+hub/src/sync/sessionCache.ts
+  s_10b42f9da99ebe::t_48d1dd1b90423e 3499-3503
+  s_10b42f9da99ebe::t_e7e042f34f8a14 4321-4325,4328,4330
+  s_10b42f9da99ebe::t_f64599516d16e6 2784,2824
+  s_10b42f9da99ebe::t_bb49356ad9451d 2755-2763,2803,3063,3080-3081,3495
+  s_10b42f9da99ebe::t_0506c852c39a54 3023-3030
+  s_10b42f9da99ebe::t_cee80a4a15e5c0 3085,3089,3220,3225
+  s_10b42f9da99ebe::t_e3577b4c82a8f2 2971-2977,2990-2991,2998,3127
+  s_10b42f9da99ebe::t_3aa939d93fb90a 2764,2774,2785-2801,2980-2985,3049
+  s_10b42f9da99ebe::t_10178882051364 2986
+hub/src/web/routes/messages.ts
+  s_10b42f9da99ebe::t_faefda9c397f36 205-215,217-219
+  s_10b42f9da99ebe::t_118c7237ae0373 2,177,216
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.3",
+  "base_commit_sha": "a25faee0fd57e6eaf7862d7e77a0c0b4a26ed1c3",
+  "prompts": {},
+  "sessions": {
+    "s_10b42f9da99ebe": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2139f-5c24-7193-b77a-a63e9f2915fe",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Xujie Shen <shenxujie.sxj@antgroup.com>"
+    }
+  },
+  "trace_turns": {
+    "t_016914bf0a18ff": 176,
+    "t_0506c852c39a54": 180,
+    "t_08a7df026d869d": 181,
+    "t_118c7237ae0373": 181,
+    "t_196dc996e6be60": 182,
+    "t_1acaf07c5d0d1e": 183,
+    "t_1ba2df976f7cb3": 176,
+    "t_1eb631e50cce91": 180,
+    "t_28f254c01c3d37": 176,
+    "t_2cba910628fe36": 181,
+    "t_2d339b18057747": 183,
+    "t_2dc24d4989cbd2": 180,
+    "t_325d5a460720f0": 182,
+    "t_3289cf01323802": 181,
+    "t_348ddad456ddff": 176,
+    "t_38242e17e8b19d": 181,
+    "t_3aa939d93fb90a": 181,
+    "t_485f8b0e81b0e8": 182,
+    "t_48d1dd1b90423e": 176,
+    "t_4a96e558357e55": 182,
+    "t_4b9cdea8075a11": 180,
+    "t_5003cdc1804f01": 181,
+    "t_5240caec69ea78": 176,
+    "t_597ee9956585f6": 176,
+    "t_5c1bce7c4bedc7": 180,
+    "t_5ce4dd14c83177": 176,
+    "t_5d5279dd4727a9": 176,
+    "t_5dda6f1c8cdd21": 176,
+    "t_5e89e29119c001": 180,
+    "t_61db7746e37a84": 180,
+    "t_71c2f40ca577e9": 180,
+    "t_73ce9b0ff7ec94": 176,
+    "t_7be97f4c79bb46": 176,
+    "t_87a4dc28a19860": 183,
+    "t_8d10937df9d704": 183,
+    "t_8daa74e97a693c": 176,
+    "t_96417f40edb30e": 180,
+    "t_98168ec04c9772": 180,
+    "t_9aca50eff54a68": 181,
+    "t_9afe902cf6205c": 182,
+    "t_9e7057e47cc8c9": 176,
+    "t_a05dff391e1357": 176,
+    "t_a39162e7a3fd71": 176,
+    "t_a6d7abf3dae32d": 176,
+    "t_ace2f8f4813245": 183,
+    "t_af89df1b95199d": 181,
+    "t_bb49356ad9451d": 176,
+    "t_c1b488c300afa4": 182,
+    "t_cee80a4a15e5c0": 176,
+    "t_d5dcc50b9606b1": 180,
+    "t_dd9ee774cc1eef": 181,
+    "t_dfbe0e513b9344": 181,
+    "t_e3577b4c82a8f2": 180,
+    "t_e6550e6c812d43": 180,
+    "t_e7891878379ed9": 180,
+    "t_e7e042f34f8a14": 182,
+    "t_e92ded42ebc494": 183,
+    "t_ecd0277cd0e758": 181,
+    "t_f64599516d16e6": 176,
+    "t_faefda9c397f36": 180,
+    "t_faf7a38b27bed0": 176,
+    "t_fe8acffa445415": 182
+  }
+}

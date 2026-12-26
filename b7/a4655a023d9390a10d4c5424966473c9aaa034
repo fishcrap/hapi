@@ -1,0 +1,85 @@
+web/src/types/api.ts
+  s_10b42f9da99ebe::t_5f919871c28338 38
+cli/src/modules/common/workspaceFileHandlers.test.ts
+  s_10b42f9da99ebe::t_b66c5a91d9c795 3,10,136-179,188
+web/src/routes/sessions/file.test.tsx
+  s_10b42f9da99ebe::t_b66c5a91d9c795 13-15,26-27,35,80,92-110
+  s_10b42f9da99ebe::t_49d5fc2c7e96d3 111-112
+hub/src/sync/syncEngine.ts
+  s_10b42f9da99ebe::t_a0351b2fad0c1c 6970-6985
+cli/src/modules/common/workspaceFileHandlers.ts
+  s_10b42f9da99ebe::t_b66c5a91d9c795 135-138,259-260
+  s_10b42f9da99ebe::t_a0351b2fad0c1c 1-2,4,12,29,78-79,130-134,139-176,255-258,261-277,280
+  s_10b42f9da99ebe::t_d8c095c9ec1ad8 278-279
+  s_10b42f9da99ebe::t_ed77b514595510 281-283
+hub/src/sync/rpcGateway.ts
+  s_10b42f9da99ebe::t_a0351b2fad0c1c 68-69,591-592
+  s_10b42f9da99ebe::t_981c2021dd4fa5 593-594
+web/src/routes/sessions/file.tsx
+  s_10b42f9da99ebe::t_5f919871c28338 3-4,35-37,227,231-232,249,253-254,258,270-274,302,304-305,310-311,401-402,408-411,499-517
+web/src/routes/sessions/file.htmlPreview.test.tsx
+  s_10b42f9da99ebe::t_b66c5a91d9c795 16
+web/src/components/assistant-ui/markdown-a.test.tsx
+  s_10b42f9da99ebe::t_b66c5a91d9c795 18-19,82-106
+web/src/lib/remark-file-path-links.ts
+  s_10b42f9da99ebe::t_73aad07a1d716e 25-36,230-234,291
+web/src/api/client.ts
+  s_10b42f9da99ebe::t_5f919871c28338 66,779-781
+  s_10b42f9da99ebe::t_5d5d3d10735c9c 782-783
+web/src/router.tsx
+  s_10b42f9da99ebe::t_5f919871c28338 1403-1404,1442-1445
+  s_10b42f9da99ebe::t_dd5bcee26a162c 1446
+web/src/lib/locales/zh-CN.ts
+  s_10b42f9da99ebe::t_5f919871c28338 806-809
+cli/package.json
+  s_10b42f9da99ebe::t_3c048b0c2b1adb 3
+cli/src/api/apiMachine.ts
+  s_10b42f9da99ebe::t_a0351b2fad0c1c 216
+hub/src/web/routes/git.ts
+  s_10b42f9da99ebe::t_a0351b2fad0c1c 3,297-308
+  s_10b42f9da99ebe::t_9dfe68aa25cfd8 309-311
+shared/src/rpcMethods.ts
+  s_10b42f9da99ebe::t_a0351b2fad0c1c 37
+web/src/lib/remark-file-path-links.test.ts
+  s_10b42f9da99ebe::t_b66c5a91d9c795 2,36-48
+web/src/lib/query-keys.ts
+  s_10b42f9da99ebe::t_5f919871c28338 23
+hub/src/web/routes/git.test.ts
+  s_10b42f9da99ebe::t_b66c5a91d9c795 87-106
+hub/src/sync/syncEngineWorkspaceFallback.test.ts
+  s_10b42f9da99ebe::t_b66c5a91d9c795 36,52-67
+shared/src/apiTypes.ts
+  s_10b42f9da99ebe::t_a0351b2fad0c1c 1179-1193
+web/src/components/assistant-ui/markdown-text.tsx
+  s_10b42f9da99ebe::t_73aad07a1d716e 31,535,537,540-544,728-731,746,752
+shared/src/runnerCapabilities.ts
+  s_10b42f9da99ebe::t_a0351b2fad0c1c 41,59
+web/src/lib/locales/en.ts
+  s_10b42f9da99ebe::t_5f919871c28338 808-811
+bun.lock
+  s_10b42f9da99ebe::t_e04541ea8ba287 16
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.9",
+  "base_commit_sha": "b7a4655a023d9390a10d4c5424966473c9aaa034",
+  "prompts": {},
+  "sessions": {
+    "s_10b42f9da99ebe": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2139f-5c24-7193-b77a-a63e9f2915fe",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "Xujie Shen <shenxujie.sxj@antgroup.com>"
+    }
+  },
+  "trace_turns": {
+    "t_3c048b0c2b1adb": 145,
+    "t_5f919871c28338": 144,
+    "t_73aad07a1d716e": 144,
+    "t_a0351b2fad0c1c": 144,
+    "t_b66c5a91d9c795": 144,
+    "t_eb68c8da2ecd7f": 144
+  }
+}

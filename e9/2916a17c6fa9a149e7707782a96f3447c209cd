@@ -1,0 +1,160 @@
+hub/src/socket/handlers/cli/sessionHandlers.ts
+  s_10b42f9da99ebe::t_0a2bddda6cd19b 105
+hub/src/web/routes/cli.test.ts
+  s_10b42f9da99ebe::t_e991cab3969840 603
+hub/src/web/routes/sessions.test.ts
+  s_10b42f9da99ebe::t_e991cab3969840 2671-2673,2675,2715
+  s_10b42f9da99ebe::t_4040a67a022930 3139-3140
+  s_10b42f9da99ebe::t_5723348c9c6477 3106,3122-3127,3134,3154-3156,3158-3169
+cli/src/codex/shared/root.test.ts
+  s_10b42f9da99ebe::t_968c59fe84f13b 6,139-142,1227-1245
+  s_10b42f9da99ebe::t_a7bd3a7262339f 1246
+hub/src/store/sessionReceipts.ts
+  s_10b42f9da99ebe::t_970b25c05fe6bf 181
+  s_10b42f9da99ebe::t_13a27c31a562ba 57-59
+hub/src/store/messageTarget.ts
+  s_10b42f9da99ebe::t_e017e320590521 38,51
+cli/src/utils/MessageQueue2.test.ts
+  s_10b42f9da99ebe::t_968c59fe84f13b 6-18
+cli/src/api/types.ts
+  s_10b42f9da99ebe::t_c2eb3abf841d12 76
+hub/src/sync/groupMemberWaitingNotice.ts
+  s_10b42f9da99ebe::t_e017e320590521 243-244,248-253
+hub/src/store/sessionRedirectStore.ts
+  s_10b42f9da99ebe::t_e017e320590521 21-26,28,30-37,47-48,51,54,80-99
+  s_10b42f9da99ebe::t_39da3670b25c7e 100
+cli/src/commands/pingPeer.test.ts
+  s_10b42f9da99ebe::t_5723348c9c6477 178-190
+hub/src/sync/sessionReceiptService.ts
+  s_10b42f9da99ebe::t_e017e320590521 326
+  s_10b42f9da99ebe::t_886aa292882528 136-139,192,194-200,235,252-253
+  s_10b42f9da99ebe::t_970b25c05fe6bf 140,221,231,234
+  s_10b42f9da99ebe::t_13a27c31a562ba 193
+  s_10b42f9da99ebe::t_e991cab3969840 342-348
+  s_10b42f9da99ebe::t_c2eb3abf841d12 3,201,209-210,250-251,670
+hub/src/sync/syncEngine.ts
+  s_10b42f9da99ebe::t_0a2bddda6cd19b 5930,5940,5952,6789,7319
+  s_10b42f9da99ebe::t_4040a67a022930 1752-1753,1758,1761-1762
+  s_10b42f9da99ebe::t_e991cab3969840 6052
+shared/src/schemas.ts
+  s_10b42f9da99ebe::t_0a2bddda6cd19b 357-358
+cli/src/claude/utils/startHappyServer.test.ts
+  s_10b42f9da99ebe::t_5723348c9c6477 375-380
+hub/src/sync/syncEngine.receipts.test.ts
+  s_10b42f9da99ebe::t_e6a584433e6c32 473-505
+hub/src/web/routes/sessionReceipts.test.ts
+  s_10b42f9da99ebe::t_4040a67a022930 24-25,57-72
+cli/src/modules/pingPeer/peerReply.test.ts
+  s_10b42f9da99ebe::t_13a27c31a562ba 15-17,46-49,52-54,124-125,127-139
+  s_10b42f9da99ebe::t_828bfe01eb7cae 126
+  s_10b42f9da99ebe::t_d6d08454a0fb3b 140
+hub/src/sync/messageService.ts
+  s_10b42f9da99ebe::t_c2eb3abf841d12 14,45
+hub/src/socket/handlers/cli/sessionHandlers.test.ts
+  s_10b42f9da99ebe::t_e991cab3969840 1158,1185
+shared/src/sessionReceipts.ts
+  s_10b42f9da99ebe::t_13a27c31a562ba 92,113-115
+  s_10b42f9da99ebe::t_c2eb3abf841d12 27-35
+hub/src/store/index.ts
+  s_10b42f9da99ebe::t_c2eb3abf841d12 11,214,217,219-220,224-232
+  s_10b42f9da99ebe::t_0a2bddda6cd19b 350,367,394-404
+  s_10b42f9da99ebe::t_970b25c05fe6bf 216,233-246
+  s_10b42f9da99ebe::t_886aa292882528 352-359,361-362,364-366
+  s_10b42f9da99ebe::t_e017e320590521 149,1669-1679
+  s_10b42f9da99ebe::t_93afd6a3c58899 1680-1681
+hub/src/web/routes/cli.ts
+  s_10b42f9da99ebe::t_0a2bddda6cd19b 172
+hub/src/sync/sessionModel.test.ts
+  s_10b42f9da99ebe::t_260a55928eaa89 4835,4866-4867,4869,4871,4873-4883
+hub/src/web/routes/messages.ts
+  s_10b42f9da99ebe::t_4040a67a022930 200
+hub/src/sync/sessionReceiptService.test.ts
+  s_10b42f9da99ebe::t_e991cab3969840 1300-1320
+  s_10b42f9da99ebe::t_968c59fe84f13b 776-793,796-813
+  s_10b42f9da99ebe::t_13a27c31a562ba 794-795
+  s_10b42f9da99ebe::t_0d7a753fd529ae 750-775
+cli/src/codex/shared/root.ts
+  s_10b42f9da99ebe::t_c2eb3abf841d12 14,171
+cli/src/modules/pingPeer/pingPeer.ts
+  s_10b42f9da99ebe::t_c2eb3abf841d12 17,157
+  s_10b42f9da99ebe::t_828bfe01eb7cae 1175-1176,1282,1294-1295,1557,1591-1595,1597-1600,1602-1603,1611,1626
+  s_10b42f9da99ebe::t_fe06ad42ccd951 174-175,311,354-356,625,629
+  s_10b42f9da99ebe::t_85c00bedb8e5c4 1280-1281,1286,1596,1601,1627
+cli/src/commands/pingPeer.ts
+  s_10b42f9da99ebe::t_fe06ad42ccd951 236
+hub/src/sync/groupMemberWaitingNotice.test.ts
+  s_10b42f9da99ebe::t_e6a584433e6c32 439-459
+cli/src/modules/pingPeer/peerGroupMembers.test.ts
+  s_10b42f9da99ebe::t_5723348c9c6477 90-91,105,126-134
+  s_10b42f9da99ebe::t_d869ed7ecfc4b3 135-136
+hub/src/sync/sessionCache.ts
+  s_10b42f9da99ebe::t_0a2bddda6cd19b 9,2921-2926,3658-3662,3671,4349,4356-4371
+  s_10b42f9da99ebe::t_4040a67a022930 382-383,389-391
+  s_10b42f9da99ebe::t_e017e320590521 3051,3371
+  s_10b42f9da99ebe::t_260a55928eaa89 3519-3521,3528,3536,4344,4346,4355,4376
+hub/src/web/routes/sessionReceipts.ts
+  s_10b42f9da99ebe::t_4040a67a022930 30
+hub/src/sync/sessionIdentity.test.ts
+  s_10b42f9da99ebe::t_e017e320590521 65-66
+  s_10b42f9da99ebe::t_85c00bedb8e5c4 2-5,28-62
+cli/src/utils/MessageQueue2.ts
+  s_10b42f9da99ebe::t_c2eb3abf841d12 1,827-830,840
+hub/src/sync/sessionCache-merge-groups.test.ts
+  s_10b42f9da99ebe::t_e6a584433e6c32 47-71
+  s_10b42f9da99ebe::t_2df5effec5fc4f 45,114-116,118-139
+  s_10b42f9da99ebe::t_f3228d4c084ee6 117
+  s_10b42f9da99ebe::t_4040a67a022930 43-44
+  s_10b42f9da99ebe::t_383900d538cc2a 46
+hub/src/web/routes/sessions.ts
+  s_10b42f9da99ebe::t_fe06ad42ccd951 221-228,230-233,235,237-248,251-266,294-297,325-327,335-338,366-367,386
+  s_10b42f9da99ebe::t_4040a67a022930 249-250
+  s_10b42f9da99ebe::t_e991cab3969840 457-458
+cli/src/claude/utils/startHappyServer.ts
+  s_10b42f9da99ebe::t_fe06ad42ccd951 1100,1104,1111,1117
+docs/api/client-contract/rest.md
+  s_10b42f9da99ebe::t_35b5077c0c3f17 47,109-110,438-440
+docs/guide/peer-sessions.md
+  s_10b42f9da99ebe::t_970b25c05fe6bf 82
+  s_10b42f9da99ebe::t_260a55928eaa89 120
+  s_10b42f9da99ebe::t_35b5077c0c3f17 66,116,118-119
+hub/src/sync/opencodeClear.test.ts
+  s_10b42f9da99ebe::t_0a2bddda6cd19b 656-657
+  s_10b42f9da99ebe::t_2df5effec5fc4f 88-144
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.3",
+  "base_commit_sha": "e92916a17c6fa9a149e7707782a96f3447c209cd",
+  "prompts": {},
+  "sessions": {
+    "s_10b42f9da99ebe": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2139f-5c24-7193-b77a-a63e9f2915fe",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Xujie Shen <shenxujie.sxj@antgroup.com>"
+    }
+  },
+  "trace_turns": {
+    "t_0a2bddda6cd19b": 173,
+    "t_0d7a753fd529ae": 173,
+    "t_13a27c31a562ba": 173,
+    "t_260a55928eaa89": 173,
+    "t_2df5effec5fc4f": 173,
+    "t_35b5077c0c3f17": 173,
+    "t_4040a67a022930": 173,
+    "t_5723348c9c6477": 173,
+    "t_828bfe01eb7cae": 173,
+    "t_85c00bedb8e5c4": 173,
+    "t_886aa292882528": 173,
+    "t_968c59fe84f13b": 173,
+    "t_970b25c05fe6bf": 173,
+    "t_c2eb3abf841d12": 173,
+    "t_e017e320590521": 173,
+    "t_e6a584433e6c32": 173,
+    "t_e991cab3969840": 173,
+    "t_f3228d4c084ee6": 173,
+    "t_fe06ad42ccd951": 173
+  }
+}

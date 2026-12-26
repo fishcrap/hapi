@@ -1,0 +1,53 @@
+hub/src/sync/messageService.ts
+  s_10b42f9da99ebe::t_d579854170d8c5 389-393
+e2e/history-load.spec.ts
+  s_10b42f9da99ebe::t_bae5e637356b74 63-75
+shared/src/apiTypes.ts
+  s_10b42f9da99ebe::t_d579854170d8c5 181-183
+hub/src/store/messageStore.ts
+  s_10b42f9da99ebe::t_d579854170d8c5 70-73,83-85,88-95,98-102,104-114,123,128,132-152
+  s_10b42f9da99ebe::t_b900e2b211107d 153-154
+hub/src/store/liveTailCache.test.ts
+  s_10b42f9da99ebe::t_0438503230c07e 66-91
+web/src/api/client.ts
+  s_10b42f9da99ebe::t_d579854170d8c5 697,715
+web/src/lib/message-window-store.ts
+  s_10b42f9da99ebe::t_4a26e470432a35 1345,1347,1360,1391-1396,1399-1409,1423-1427,1438-1441
+hub/src/web/routes/messages.test.ts
+  s_10b42f9da99ebe::t_0438503230c07e 31,89,628-649
+  s_10b42f9da99ebe::t_f55e96057eaaca 650-651
+web/src/lib/message-window-store.test.ts
+  s_10b42f9da99ebe::t_0438503230c07e 2963-3013
+hub/src/sync/syncEngine.ts
+  s_10b42f9da99ebe::t_d579854170d8c5 812-815
+web/e2e-fixtures/history-load-fixture.tsx
+  s_10b42f9da99ebe::t_bae5e637356b74 139,357,408,439,441-442,444,525,595
+hub/src/web/routes/messages.ts
+  s_10b42f9da99ebe::t_d579854170d8c5 49-56
+bun.lock
+  s_10b42f9da99ebe::t_adb6c6f516ed64 16
+cli/package.json
+  s_10b42f9da99ebe::t_0332954bf03382 3
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.2",
+  "base_commit_sha": "29a138938537521b9327ac7fea88f9a601eb0ad5",
+  "prompts": {},
+  "sessions": {
+    "s_10b42f9da99ebe": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2139f-5c24-7193-b77a-a63e9f2915fe",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Xujie Shen <shenxujie.sxj@antgroup.com>"
+    }
+  },
+  "trace_turns": {
+    "t_0438503230c07e": 156,
+    "t_4a26e470432a35": 156,
+    "t_bae5e637356b74": 156,
+    "t_d579854170d8c5": 156
+  }
+}
