@@ -3037,13 +3037,14 @@ export class SessionCache {
                     this.store.turns.transferSession(oldSessionId, newSessionId)
                     // Write the redirect before the row disappears so a concurrent
                     // lookup of the old id never observes "neither row nor redirect".
+                    const parentTargetId = this.groupSuccessor(oldSessionId, newSessionId)
                     this.store.sessionRedirects.record(oldSessionId, newSessionId, namespace)
                     const deleted = this.store.sessions.deleteSession(oldSessionId, namespace)
                     if (!deleted) {
                         throw new Error('Failed to delete old session during merge')
                     }
                     // So do the receipts waiting on it, or on a session that messaged it.
-                    this.store.sessionReceipts.transfer(oldSessionId, newSessionId)
+                    this.store.sessionReceipts.transfer(oldSessionId, newSessionId, parentTargetId)
                 }
 
                 return {
@@ -3173,6 +3174,22 @@ export class SessionCache {
         }
     }
 
+    // A native dedup can retire the pre-clear row long after its group
+    // moved on. Its transcript follows the native survivor, while members
+    // and pending replies belong to the already-established replacement.
+    private groupSuccessor(oldId: string, newId: string): string {
+        const chain = this.store.getMessageTargetChain(oldId)
+        if (!chain || chain.length < 2) return newId
+        let destination = newId
+        for (const [i, row] of chain.entries()) {
+            if (i + 1 === chain.length) break
+            const meta = row.metadata as { supersededBySessionId?: string } | null
+            if (!meta?.supersededBySessionId) break
+            destination = chain[i + 1]!.id
+        }
+        return destination
+    }
+
     private transferSessionMetadataAndGroup(
         oldSessionId: string,
         newSessionId: string,
@@ -3196,7 +3213,7 @@ export class SessionCache {
         }
         if (!metadataTransferred) throw new Error('Failed to preserve session metadata during merge')
         return deleteOldSession
-            ? this.transferGroupMembership(oldSessionId, newSessionId, namespace)
+            ? this.transferGroupMembership(oldSessionId, this.groupSuccessor(oldSessionId, newSessionId), namespace)
             : []
     }
 
@@ -3340,6 +3357,7 @@ export class SessionCache {
             this.store.turns.transferSession(oldSessionId, newSessionId)
             // Write the redirect before the row disappears so a concurrent
             // lookup of the old id never observes "neither row nor redirect".
+            const parentTargetId = this.groupSuccessor(oldSessionId, newSessionId)
             this.store.sessionRedirects.record(oldSessionId, newSessionId, namespace)
             const deleted = this.store.sessions.deleteSession(oldSessionId, namespace)
             if (!deleted) {
@@ -3361,7 +3379,7 @@ export class SessionCache {
             this.agentProgressAtBySessionId.delete(oldSessionId)
             this.attachedJobEmitVersion.delete(oldSessionId)
             // So do the receipts waiting on it, or on a session that messaged it.
-            this.store.sessionReceipts.transfer(oldSessionId, newSessionId)
+            this.store.sessionReceipts.transfer(oldSessionId, newSessionId, parentTargetId)
             this.hooks.onSessionMergedAway?.(oldSessionId, newSessionId)
         } else {
             this.refreshSession(oldSessionId)

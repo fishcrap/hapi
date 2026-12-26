@@ -226,7 +226,10 @@ describe('pi peer MCP integration', () => {
         vi.stubEnv('HAPI_PI_MCP_URL', 'http://127.0.0.1:12345/');
         const harness = loadExtension({ registerMcpServer: false });
         const listTool = harness.registeredTools.get('mcp__hapi__list_peers');
-        expect(listTool).toBeDefined();
+        expect(listTool.parameters.groupOnly).toBeDefined();
+        for (const name of ['ping_peer', 'spawn_peer']) {
+            expect(harness.registeredTools.get('mcp__hapi__' + name).parameters.replyVia.enum).toEqual(['hub', 'caller']);
+        }
 
         const fetchMock = vi.fn()
             .mockResolvedValueOnce({

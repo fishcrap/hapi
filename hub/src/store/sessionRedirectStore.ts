@@ -63,6 +63,16 @@ export class SessionRedirectStore {
         return resolved
     }
 
+    /** Existing rows win over historical redirects when an id is reused. */
+    mergedSources(sessionId: string, namespace: string): string[] {
+        const rows = this.db.prepare(`
+            SELECT old_id FROM session_redirects r
+            WHERE r.namespace = ? AND r.new_id = ?
+              AND NOT EXISTS (SELECT 1 FROM sessions s WHERE s.id = r.old_id)
+        `).all(namespace, sessionId) as Array<{ old_id: string }>
+        return rows.map(row => row.old_id)
+    }
+
     /** Drop redirects that lead to `sessionId` (used when that session is deleted for good). */
     deleteTargeting(sessionId: string, namespace: string): void {
         this.db.prepare(

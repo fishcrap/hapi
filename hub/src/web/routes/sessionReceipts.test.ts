@@ -85,6 +85,20 @@ describe('session receipt routes', () => {
         expect(await call(app, 'POST', '/sessions/tenant-worker/receipts', body)).toMatchObject({ status: 404 })
     })
 
+    it('rejects a receipt registered for someone else’s queued or consumed message', async () => {
+        const { app, store } = setup()
+        for (const id of ['home', 'other', 'worker']) {
+            store.sessions.getOrCreateSession(id, { path: '/tmp', flavor: 'claude' }, null, 'default', undefined, undefined, undefined, id)
+        }
+        const taskLocalId = 'ping-peer-task'
+        store.messages.addMessage('worker', { role: 'user', content: { type: 'text', text: 'task' }, meta: { peerCallerSessionId: 'home' } }, taskLocalId)
+        const register = (parentSessionId: string) => call(app, 'POST', '/sessions/worker/receipts', { parentSessionId, taskLocalId, kind: 'turn_end' })
+        expect(await register('other')).toMatchObject({ status: 409, body: { code: 'parent_mismatch' } })
+        store.recordMessagesConsumed('worker', [taskLocalId], Date.now(), 'default', { steered: true })
+        expect(await register('other')).toMatchObject({ status: 409 })
+        expect(await register('home')).toMatchObject({ status: 201 })
+    })
+
     it('answers a session that already has as many waiting as it may with 429', async () => {
         const { app, store } = setup()
         for (const id of ['home', 'a', 'b']) {

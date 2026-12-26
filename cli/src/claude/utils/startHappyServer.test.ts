@@ -354,14 +354,24 @@ describe('startHappyServer skill_lookup', () => {
         }
     })
 
-    it('lists active peers by default and forwards includeInactive', async () => {
+    it('lists active peers by default and forwards includeInactive and groupOnly', async () => {
         const list = vi.spyOn(peerMessages, 'listPeerSessions').mockResolvedValue([])
         try {
             const mcp = await connect(false)
             await mcp.callTool({ name: 'list_peers', arguments: {} })
             expect(list).toHaveBeenLastCalledWith(expect.objectContaining({ includeInactive: false }))
+            expect(list.mock.calls.at(-1)?.[0]?.groupLeaderId).toBeUndefined()
             await mcp.callTool({ name: 'list_peers', arguments: { includeInactive: true } })
             expect(list).toHaveBeenLastCalledWith(expect.objectContaining({ includeInactive: true }))
+            expect(list.mock.calls.at(-1)?.[0]?.groupLeaderId).toBeUndefined()
+            list.mockResolvedValue(Array.from({ length: 40 }, (_, i) => ({
+                id: 'member-' + i, active: true, updatedAt: i, metadata: { groupLeaderId: 'parent-id' }
+            })))
+            const group = await mcp.callTool({ name: 'list_peers', arguments: { groupOnly: true } }) as ToolResult
+            expect(group.content?.[0]?.text).toContain('member-0  idle [member]')
+            const limited = await mcp.callTool({ name: 'list_peers', arguments: { groupOnly: true, limit: 3 } }) as ToolResult
+            expect(limited.content?.[0]?.text).not.toContain('member-0  idle')
+            expect(list).toHaveBeenLastCalledWith(expect.objectContaining({ includeInactive: false, groupLeaderId: 'parent-id' }))
         } finally {
             list.mockRestore()
         }

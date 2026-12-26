@@ -13,12 +13,16 @@
 import { randomUUID } from 'node:crypto'
 import axios, { type AxiosInstance } from 'axios'
 import {
+    FOLLOW_SESSION_REDIRECTS_HEADER,
     extractAssistantPlainText,
     getPermissionModesForFlavor,
     isObject,
     isSteeringSupportedForSession,
     hasActiveSteeringTurn,
+    computePendingRequests,
+    type AgentState,
     type MessageDeliveryMode,
+    type PendingRequest
 } from '@hapi/protocol'
 import { extractSessionCitationIds, normalizeSessionIdPrefix } from '@hapi/protocol/sessionCitation'
 import { configuration } from '@/configuration'
@@ -69,13 +73,21 @@ export type PingPeerSessionSummary = {
     id: string
     active: boolean
     thinking?: boolean
-    agentState?: { steeringActive?: boolean; controlledByUser?: boolean } | null
+    /** What a full session row reports about itself; a list summary carries the counts below instead. */
+    agentState?: Pick<AgentState, 'controlledByUser' | 'requests' | 'steeringActive'> | null
     updatedAt?: number
+    /** Hub list summary: requests the agent is blocked on, counted in full and listed up to a cap. */
+    pendingRequestsCount?: number
+    pendingRequests?: PendingRequest[]
+    pendingRequestRefs?: Array<Pick<PendingRequest, 'id' | 'nonBlocking'>>
+    /** Hub list summary: background tasks the agent declared (Claude Code snapshots). */
+    backgroundTaskCount?: number
     metadata?: {
         name?: string
         flavor?: string | null
         path?: string | null
         machineId?: string | null
+        groupLeaderId?: string | null
         lifecycleState?: string | null
         piSessionId?: string
         agentSessionId?: string
@@ -156,6 +168,8 @@ export type ListPeerSessionsOptions = {
     order?: 'updatedAt'
     /** Include inactive sessions (default false: hub filters to active before limit). */
     includeInactive?: boolean
+    /** Only return sessions whose group leader is this session id (filtered by the hub before limit). */
+    groupLeaderId?: string
 }
 
 export type SearchPeerSessionsOptions = {
@@ -291,7 +305,7 @@ async function listSessions(
     apiUrl: string,
     jwt: string,
     http: AxiosInstance,
-    options: { limit?: number; order?: 'updatedAt'; activeOnly?: boolean } = {}
+    options: { limit?: number; order?: 'updatedAt'; activeOnly?: boolean; groupLeaderId?: string } = {}
 ): Promise<PingPeerSessionSummary[]> {
     const params: Record<string, string | number> = {}
     if (options.limit !== undefined) {
@@ -302,6 +316,9 @@ async function listSessions(
     }
     if (options.activeOnly) {
         params.active = 'true'
+    }
+    if (options.groupLeaderId) {
+        params.groupLeaderId = options.groupLeaderId
     }
     const response = await http.get(
         `${apiUrl}/api/sessions`,
@@ -338,12 +355,13 @@ async function getSession(
     apiUrl: string,
     jwt: string,
     sessionId: string,
-    http: AxiosInstance
+    http: AxiosInstance,
+    followRedirects = false
 ): Promise<PingPeerSessionSummary> {
     const response = await http.get(
         `${apiUrl}/api/sessions/${encodeURIComponent(sessionId)}`,
         {
-            headers: authHeaders(jwt),
+            headers: { ...authHeaders(jwt), ...(followRedirects ? { [FOLLOW_SESSION_REDIRECTS_HEADER]: '1' } : {}) },
             timeout: 10_000,
             validateStatus: () => true
         }
@@ -461,13 +479,19 @@ async function sendMessage(
     /** `default` lets the Hub apply its follow-up default; an older Hub rejects it. */
     deliveryMode: MessageDeliveryMode | 'default',
     autoSteerFallback = false,
-    onProgress?: (message: string) => void
+    onProgress?: (message: string) => void,
+    peerCallerSessionId?: string
 ): Promise<{ delivery: PingPeerResult['delivery']; steerNote?: string }> {
     // The existing queued-message steer action accepts localId as well as id.
     // Both modes retain the peer identity so only runtime ACKs prove delivery.
     const response = await http.post(
         `${apiUrl}/api/sessions/${encodeURIComponent(sessionId)}/messages`,
-        deliveryMode === 'default' ? { text: message, localId, deliveryMode } : { text: message, localId },
+        {
+            text: message,
+            localId,
+            ...(deliveryMode === 'default' ? { deliveryMode } : {}),
+            ...(peerCallerSessionId ? { peerCallerSessionId } : {})
+        },
         {
             headers: authHeaders(jwt),
             timeout: 30_000,
@@ -587,15 +611,27 @@ export async function listPeerSessions(
     const accessToken = resolveAccessToken(options.accessToken)
     const http = options.http ?? axios
     const jwt = await exchangeJwt(apiUrl, accessToken, http)
-    const [sessions, machineLabels] = await Promise.all([
+    const groupLeaderId = options.groupLeaderId?.trim() || undefined
+    const [sessions, machineLabels, caller] = await Promise.all([
         listSessions(apiUrl, jwt, http, {
-            limit: options.limit ?? 200,
+            // A group is listed whole. Its members can be older than the newest sessions of the namespace, and a hub
+            // that does not know `groupLeaderId` answers with the newest rows it has, so no limit is sent: the
+            // filter below then still sees every member.
+            ...(groupLeaderId ? {} : { limit: options.limit ?? 200 }),
             order: options.order ?? 'updatedAt',
-            activeOnly: !options.includeInactive
+            activeOnly: !options.includeInactive,
+            groupLeaderId
         }),
-        fetchMachineLabels(apiUrl, jwt, http)
+        fetchMachineLabels(apiUrl, jwt, http),
+        // The caller's own row is not a member, so a hub that filters by group does not return it. It comes along
+        // when one is found, for the same-machine / same-cwd marks of the plain list.
+        groupLeaderId ? getSession(apiUrl, jwt, groupLeaderId, http).catch(() => null) : Promise.resolve(null)
     ])
-    return sessions.map((session) => ({
+    const listed = groupLeaderId
+        ? sessions.filter((session) => session.id === groupLeaderId || isGroupMemberOf(session, groupLeaderId))
+        : sessions
+    if (groupLeaderId && caller && !listed.some((session) => session.id === caller.id)) listed.unshift(caller)
+    return listed.map((session) => ({
         ...session,
         machineLabel: resolveMachineLabel(session.metadata?.machineId, machineLabels)
     }))
@@ -677,11 +713,14 @@ export type FormatPeerSessionsListOptions = {
     maxRows?: number
     /**
      * Omit this session id (the caller) from the shortlist. When the caller
-     * row is present, peers on its machine / cwd are marked for conflict triage.
+     * row is present, peers on its machine / cwd are marked for conflict triage;
+     * sessions led by this id are marked `[member]`.
      */
     excludeSessionId?: string
     /** The list was fetched with inactive sessions included. */
     includeInactive?: boolean
+    /** The list was scoped to the caller's own group members (`--group` / `groupOnly`). */
+    groupOnly?: boolean
     /**
      * When the fetch was intentionally bounded, signal overflow without claiming
      * an exact omitted count from the sample.
@@ -795,6 +834,48 @@ const PEER_LIST_FOOTER =
     'inspect_peer an unfamiliar peer before messaging it, and never broadcast.'
 
 /**
+ * True when the session waits on the operator: a pending tool-permission or
+ * question request. Reads the hub list summary when present, else the full
+ * row's `agentState.requests`.
+ */
+export function hasPendingRequests(session: Pick<PingPeerSessionSummary, 'agentState' | 'pendingRequestsCount' | 'pendingRequests' | 'pendingRequestRefs'>): boolean {
+    if (session.agentState?.requests) {
+        return computePendingRequests(session.agentState, 0, INSPECT_REQUEST_CAP).some(r => !r.nonBlocking)
+    }
+    const requests = session.pendingRequestRefs ?? session.pendingRequests
+    return requests?.length ? requests.some(r => !r.nonBlocking) : (session.pendingRequestsCount ?? 0) > 0
+}
+
+/** True when the agent declared background tasks (Claude Code `background_tasks_changed` snapshots). */
+export function hasBackgroundTasks(session: Pick<PingPeerSessionSummary, 'backgroundTaskCount'>): boolean {
+    return (session.backgroundTaskCount ?? 0) > 0
+}
+
+/** True when `session` is a group member led by `leaderSessionId`. */
+export function isGroupMemberOf(
+    session: Pick<PingPeerSessionSummary, 'id' | 'metadata'>,
+    leaderSessionId?: string | null
+): boolean {
+    const leader = leaderSessionId?.trim()
+    if (!leader || session.id === leader) return false
+    return session.metadata?.groupLeaderId === leader
+}
+
+/** `busy [member] [waiting] [background]` — the state word, then membership and what holds the session. */
+export function formatPeerSessionState(
+    session: PingPeerSessionSummary,
+    options?: { isMember?: boolean }
+): string {
+    const state = session.active ? (session.thinking ? 'busy' : 'idle') : 'inactive'
+    const marks = [
+        options?.isMember ? '[member]' : null,
+        session.active && hasPendingRequests(session) ? '[waiting]' : null,
+        session.active && hasBackgroundTasks(session) ? '[background]' : null
+    ].filter(Boolean)
+    return marks.length > 0 ? `${state} ${marks.join(' ')}` : state
+}
+
+/**
  * Human/agent-readable shortlist for MCP `list_peers` / `search_peers`
  * and `hapi ping-peer --list` / `hapi search-peers`.
  * Newest `updatedAt` first for list; search results keep hub rank order.
@@ -804,7 +885,7 @@ export function formatPeerSessionsList(
     sessions: PeerSessionListEntry[],
     options: FormatPeerSessionsListOptions = {}
 ): string {
-    const maxRows = options.maxRows ?? 30
+    const maxRows = options.maxRows ?? (options.groupOnly ? sessions.length : 30)
     const dense = options.dense === true
     const excludeId = options.excludeSessionId?.trim() ?? ''
     const caller = excludeId ? sessions.find((session) => session.id === excludeId) : undefined
@@ -812,6 +893,11 @@ export function formatPeerSessionsList(
         ? sessions.filter((session) => session.id !== excludeId)
         : sessions
     if (filtered.length === 0) {
+        if (options.groupOnly) {
+            return options.includeInactive
+                ? 'No group member sessions found on this hub/namespace.'
+                : 'No active group member sessions found on this hub/namespace.'
+        }
         if (options.emptyMessage) {
             return sanitizePeerDiscoveryOutput(options.emptyMessage)
         }
@@ -851,11 +937,11 @@ export function formatPeerSessionsList(
         const meta = session.metadata
         const flavor = meta?.flavor ?? '?'
         const name = resolvePeerSessionLabel(session)
-        const state = session.active ? (session.thinking ? 'busy' : 'idle') : 'inactive'
         const sameMachine = Boolean(callerMachineId) && meta?.machineId === callerMachineId
         const machine = session.machineLabel ?? meta?.machineId?.slice(0, 8) ?? '?'
         const sameCwd = sameMachine && Boolean(callerPath) && meta?.path === callerPath
         const marks = [sameMachine ? 'same-machine' : null, sameCwd ? 'same-cwd' : null].filter(Boolean)
+        const state = formatPeerSessionState(session, { isMember: isGroupMemberOf(session, excludeId) })
         return `  ${session.id}  ${state}  flavor=${flavor}  machine=${machine}  cwd=${meta?.path ?? '?'}`
             + `${marks.length > 0 ? `  [${marks.join(', ')}]` : ''}  ${name}`
     })
@@ -1018,7 +1104,10 @@ export async function pingPeer(options: PingPeerOptions): Promise<PingPeerResult
 
     onProgress?.(`sending message (${message.length} chars, ${deliveryMode}${requestedDeliveryMode === 'auto' ? ' via auto' : ''})...`)
     const localId = createPeerMessageLocalId()
-    const sent = await sendMessage(apiUrl, jwt, matched.id, message, localId, http, deliveryMode, requestedDeliveryMode === 'auto', onProgress)
+    const sent = await sendMessage(
+        apiUrl, jwt, matched.id, message, localId, http, deliveryMode,
+        requestedDeliveryMode === 'auto', onProgress, options.callerSessionId?.trim()
+    )
     // Auto queued without trying: say why, so a caller can tell it from a steer that failed.
     const steerNote = sent.steerNote ?? (requestedDeliveryMode === 'auto' && deliveryMode === 'queue'
         ? `steer not attempted: ${resumed ? 'target was just resumed' : !matched.active ? 'target was not active' : ineligibility ? AUTO_NOT_ATTEMPTED[ineligibility] : 'steering unavailable'}`
@@ -1089,9 +1178,13 @@ export type InspectPeerResult = {
     machine: string | null
     lifecycleState: string | null
     updatedAt: number | null
+    /** Tool-permission / question requests the agent is blocked on, oldest first: all of them, with their kind. */
+    pendingRequests: PendingRequest[]
     messages: InspectPeerMessage[]
 }
 
+/** An inspection wants every request the session waits on, not the few the list summary carries. */
+const INSPECT_REQUEST_CAP = Number.MAX_SAFE_INTEGER
 const DEFAULT_INSPECT_MESSAGE_LIMIT = 30
 const MAX_INSPECT_MESSAGE_LIMIT = 100
 const MAX_SNIPPET_CHARS = 1_200
@@ -1217,17 +1310,21 @@ export async function inspectPeer(options: InspectPeerOptions): Promise<InspectP
 
     const jwt = await exchangeJwt(apiUrl, accessToken, http)
     const sessions = await listSessions(apiUrl, jwt, http)
-    const matched = resolveSessionByPrefix(sessions, prefix)
-    const live = await getSession(apiUrl, jwt, matched.id, http)
-    const meta = live.metadata ?? matched.metadata ?? null
+    // A notice may predate a member merge. Only the exact old id can
+    // resolve through a redirect. Keep ambiguity checks for live prefixes.
+    const matched = sessions.some(row => row.id.startsWith(prefix))
+        ? resolveSessionByPrefix(sessions, prefix) : null
+    const live = await getSession(apiUrl, jwt, matched?.id ?? prefix, http, true)
+    const summary = matched?.id === live.id ? matched : live
+    const meta = live.metadata ?? summary.metadata ?? null
     const [{ messages }, machineLabels] = await Promise.all([
-        fetchSessionMessages(apiUrl, jwt, matched.id, messageLimit, http),
+        fetchSessionMessages(apiUrl, jwt, live.id, messageLimit, http),
         fetchMachineLabels(apiUrl, jwt, http)
     ])
 
     return {
-        sessionId: matched.id,
-        name: resolvePeerSessionLabel({ ...matched, metadata: meta ?? matched.metadata ?? null }),
+        sessionId: live.id,
+        name: resolvePeerSessionLabel({ ...summary, metadata: meta ?? summary.metadata ?? null }),
         active: live.active,
         thinking: Boolean(live.thinking),
         flavor: typeof meta?.flavor === 'string' ? meta.flavor : null,
@@ -1236,15 +1333,19 @@ export async function inspectPeer(options: InspectPeerOptions): Promise<InspectP
         lifecycleState: typeof meta?.lifecycleState === 'string' ? meta.lifecycleState : null,
         updatedAt: typeof live.updatedAt === 'number'
             ? live.updatedAt
-            : typeof matched.updatedAt === 'number'
-                ? matched.updatedAt
+            : typeof summary.updatedAt === 'number'
+                ? summary.updatedAt
                 : null,
+        pendingRequests: live.active
+            ? computePendingRequests(live.agentState, live.updatedAt ?? 0, INSPECT_REQUEST_CAP).filter(r => !r.nonBlocking)
+            : [],
         messages
     }
 }
 
 /** Human/agent-readable report for MCP tool results and CLI stdout. */
 export function formatInspectPeerReport(result: InspectPeerResult): string {
+    const pending = result.pendingRequests
     const lines: string[] = [
         `sessionId: ${result.sessionId}`,
         `path: /sessions/${result.sessionId}`,
@@ -1256,8 +1357,15 @@ export function formatInspectPeerReport(result: InspectPeerResult): string {
         `machine: ${result.machine ?? '(unknown)'}`,
         `cwd: ${result.path ?? '(unknown)'}`,
         `updatedAt: ${result.updatedAt ?? '(unknown)'}`,
-        `messages (text snippets, newest page): ${result.messages.length}`
+        `pending requests (waiting on an answer): ${pending.length}`
     ]
+    for (const request of pending) {
+        // `since` is 0 only for a request stored without a time, on a row without one either.
+        const date = new Date(request.since)
+        const since = request.since > 0 && Number.isFinite(date.getTime()) ? ` since ${date.toISOString()}` : ''
+        lines.push(`  - id ${terminalText(request.id)}  ${terminalText(request.tool)} (${request.kind})${since}`)
+    }
+    lines.push(`messages (text snippets, newest page): ${result.messages.length}`)
     if (result.messages.length === 0) {
         lines.push('(no extractable user/assistant text in this page)')
     } else {

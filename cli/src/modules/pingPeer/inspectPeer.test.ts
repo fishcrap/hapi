@@ -36,6 +36,27 @@ describe('inspectPeer', () => {
         vi.clearAllMocks()
     })
 
+    it('rebinds an old full member id to the merged row when inspecting a prior notice', async () => {
+        const oldId = '7d55ed21-8a9f-4309-b4f8-30069df36b4b'
+        const current = { id: 'survivor', active: true, thinking: false, metadata: { name: 'New worker' } }
+        const http = createHttpMock({
+            post: () => ({ status: 200, data: { token: 'test' } }),
+            get: (url, config) => {
+                if (url.endsWith('/api/sessions')) return { status: 200, data: { sessions: [current] } }
+                if (url.endsWith('/api/sessions/' + oldId)) {
+                    expect(config).toMatchObject({ headers: { 'x-hapi-follow-session-redirects': '1' } })
+                    return { status: 200, data: { session: current } }
+                }
+                if (url.endsWith('/survivor/messages')) return { status: 200, data: { messages: [] } }
+                if (url.endsWith('/machines')) return { status: 200, data: { machines: [] } }
+                throw new Error('unexpected ' + url)
+            }
+        })
+        const result = await inspectPeer({ sessionIdPrefix: oldId, apiUrl: 'http://hub.test', accessToken: 'test', http: http as never })
+        expect(result.sessionId).toBe('survivor')
+        expect(result.name).toBe('New worker')
+    })
+
     it('loads metadata and recent messages without calling resume', async () => {
         const sessionId = '7d55ed21-8a9f-4309-b4f8-30069df36b4b'
         const http = createHttpMock({
@@ -298,6 +319,7 @@ describe('formatInspectPeerReport', () => {
             machine: 'studio',
             lifecycleState: null,
             updatedAt: 1_700_000_000_000,
+            pendingRequests: [],
             messages: [
                 { id: '1', role: 'user', text: 'hello', createdAt: 1 },
                 { id: '2', role: 'agent', text: 'world', createdAt: 2 }

@@ -64,6 +64,27 @@ describe('SyncEngine.clearOpenCodeSession', () => {
             expect(result).not.toMatchObject({ type: 'error', code: 'resume_unavailable' })
         } finally { engine.stop() }
     })
+    it.each(['resume', 'reopen'] as const)('refuses direct %s of a reserved target until clear finishes', async action => {
+        const { engine, store } = createEngine()
+        try {
+            const source = engine.getOrCreateSession('reserved-source', {
+                path: '/tmp/project', host: 'host', machineId: 'machine-1', flavor: 'opencode', startedBy: 'runner'
+            }, null, 'default')
+            engine.handleSessionAlive({ sid: source.id, time: Date.now() })
+            const reserved = engine.reserveOpenCodeClearSession(source.id, 'default')
+            if (reserved.type !== 'success') throw new Error('reservation failed')
+            const id = reserved.sessionId
+            const spawn = mock(async () => ({ type: 'success' as const, sessionId: id }))
+            setSpawn(engine, spawn)
+            const result = action === 'resume'
+                ? await engine.resumeSession(id, 'default')
+                : await engine.reopenSession(id, 'default')
+            expect(result).toMatchObject({ type: 'error', code: 'resume_unavailable' })
+            expect(spawn).not.toHaveBeenCalled()
+            expect(store.isOpenCodeClearDeliveryGated(id)).toBe(true)
+        } finally { engine.stop() }
+    })
+
     it('durably reserves a replacement while the source is active and reuses it after archival', async () => {
         const { store, engine } = createEngine()
         try {

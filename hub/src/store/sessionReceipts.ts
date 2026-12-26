@@ -14,6 +14,10 @@ import { prepareCached } from './statementCache'
 export type StoredSessionReceipt = SessionReceipt & {
     /** Persisted once the child's reply is settled so delivery retries survive a hub restart. */
     outcome: SessionReceiptOutcome | null
+    /** Frozen when the original turn settles. Later steers belong to a different turn. */
+    steerIds?: string[]
+    /** A task and its correction may be awaiting the same physical reply. */
+    deliveryReceiptId?: string
 }
 
 type DbReceiptRow = {
@@ -48,18 +52,11 @@ export const SESSION_RECEIPTS_TABLE_SQL = `
         ON session_receipts(parent_session_id, state);
 `
 
-function parseOutcome(raw: string | null): SessionReceiptOutcome | null {
-    if (!raw) return null
-    try {
-        const parsed = JSON.parse(raw) as Record<string, unknown> | null
-        if (!parsed || typeof parsed !== 'object') return null
-        if (parsed.type === 'replied' && typeof parsed.text === 'string') return { type: 'replied', text: parsed.text }
-        if (parsed.type === 'no-reply') return { type: 'no-reply' }
-        if (parsed.type === 'canceled') return { type: 'canceled' }
-        if (parsed.type === 'died' && typeof parsed.reason === 'string') return { type: 'died', reason: parsed.reason }
-    } catch {
-        // Corrupt JSON falls back to recomputing from the transcript.
-    }
+function parseOutcome(parsed: Record<string, unknown>): SessionReceiptOutcome | null {
+    if (parsed.type === 'replied' && typeof parsed.text === 'string') return { type: 'replied', text: parsed.text }
+    if (parsed.type === 'no-reply') return { type: 'no-reply' }
+    if (parsed.type === 'canceled') return { type: 'canceled' }
+    if (parsed.type === 'died' && typeof parsed.reason === 'string') return { type: 'died', reason: parsed.reason }
     return null
 }
 
@@ -90,10 +87,22 @@ export function toSessionReceipt(row: DbReceiptRow): SessionReceipt {
 }
 
 function toStoredSessionReceipt(row: DbReceiptRow): StoredSessionReceipt {
-    return {
-        ...toSessionReceipt(row),
-        outcome: parseOutcome(row.outcome_json)
+    const receipt = toSessionReceipt(row)
+    if (row.outcome_json) {
+        try {
+            const parsed = JSON.parse(row.outcome_json) as Record<string, unknown>
+            return {
+                ...receipt,
+                outcome: parseOutcome(parsed),
+                ...(Array.isArray(parsed.steerIds) && parsed.steerIds.every(id => typeof id === 'string')
+                    ? { steerIds: parsed.steerIds as string[] } : {}),
+                ...(typeof parsed.deliveryReceiptId === 'string' ? { deliveryReceiptId: parsed.deliveryReceiptId } : {})
+            }
+        } catch {
+            // Corrupt JSON falls back to recomputing from the transcript.
+        }
     }
+    return { ...receipt, outcome: null }
 }
 
 export class SessionReceiptStore {
@@ -131,6 +140,14 @@ export class SessionReceiptStore {
         return row ? toStoredSessionReceipt(row) : null
     }
 
+    recipientsForTask(childId: string, localId: string): string[] {
+        const rows = prepareCached(this.db, `
+            SELECT DISTINCT parent_session_id FROM session_receipts
+            WHERE child_session_id = ? AND task_local_id = ?
+        `).all(childId, localId) as { parent_session_id: string }[]
+        return rows.map(row => row.parent_session_id)
+    }
+
     insert(input: {
         childSessionId: string
         parentSessionId: string
@@ -154,11 +171,32 @@ export class SessionReceiptStore {
      * First-write-wins so a later turn on the child cannot overwrite an
      * already-settled reply waiting for the parent to come back online.
      */
-    recordOutcome(id: string, outcome: SessionReceiptOutcome): boolean {
+    recordOutcome(
+        id: string,
+        outcome: SessionReceiptOutcome,
+        turn?: { steerIds: string[]; sameParent: (parentId: string) => boolean }
+    ): boolean {
+        // Every request in a corrected turn sees the same final steer row,
+        // including when the turn produced no text. A separate turn has a
+        // different row even if it eventually replies with the same words.
+        const lastSteer = turn?.steerIds.at(-1)
+        const candidates = lastSteer ? prepareCached(this.db, `
+            SELECT peer.parent_session_id, COALESCE(json_extract(peer.outcome_json, '$.deliveryReceiptId'), peer.id) AS owner
+            FROM session_receipts self JOIN session_receipts peer
+              ON peer.child_session_id = self.child_session_id
+            WHERE self.id = ? AND peer.id <> self.id AND peer.state IN ('pending', 'delivering', 'delivered')
+              AND CASE WHEN json_valid(peer.outcome_json) THEN json_extract(peer.outcome_json, '$.steerIds[#-1]') END = ?
+        `).all(id, lastSteer) as { parent_session_id: string; owner: string }[] : []
+        const prior = candidates.find(candidate => turn?.sameParent(candidate.parent_session_id))
+        const stored = {
+            ...outcome,
+            ...(turn?.steerIds.length ? { steerIds: turn.steerIds } : {}),
+            ...(prior ? { deliveryReceiptId: prior.owner } : {})
+        }
         const result = prepareCached(this.db,
             `UPDATE session_receipts SET outcome_json = ?
              WHERE id = ? AND state IN ('pending', 'delivering') AND outcome_json IS NULL`
-        ).run(JSON.stringify(outcome), id)
+        ).run(JSON.stringify(stored), id)
         return result.changes > 0
     }
 
@@ -191,7 +229,9 @@ export class SessionReceiptStore {
     /** The reply a delivered receipt last reported, replaced once a follow-up with a newer one went out. */
     updateDeliveredOutcome(id: string, outcome: SessionReceiptOutcome): boolean {
         const result = prepareCached(this.db,
-            `UPDATE session_receipts SET outcome_json = ? WHERE id = ? AND state = 'delivered'`
+            `UPDATE session_receipts SET outcome_json = json_patch(
+                CASE WHEN json_valid(outcome_json) THEN outcome_json ELSE '{}' END, ?
+             ) WHERE id = ? AND state = 'delivered'`
         ).run(JSON.stringify(outcome), id)
         return result.changes > 0
     }
@@ -301,13 +341,13 @@ export class SessionReceiptStore {
     }
 
     /** A merged-away session's receipts follow it to the surviving row. */
-    transfer(fromSessionId: string, toSessionId: string): number {
+    transfer(fromSessionId: string, toSessionId: string, parentTargetId = toSessionId): number {
         const child = prepareCached(this.db,
             `UPDATE session_receipts SET child_session_id = ? WHERE child_session_id = ?`
         ).run(toSessionId, fromSessionId)
         const parent = prepareCached(this.db,
             `UPDATE session_receipts SET parent_session_id = ? WHERE parent_session_id = ?`
-        ).run(toSessionId, fromSessionId)
+        ).run(parentTargetId, fromSessionId)
         return child.changes + parent.changes
     }
 }

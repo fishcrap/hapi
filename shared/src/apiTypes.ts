@@ -845,6 +845,8 @@ export type MessagesQuery = z.infer<typeof MessagesQuerySchema>
 
 export const SendMessageRequestSchema = z.object({
     text: z.string(),
+    /** Peer routing provenance, checked against the authenticated namespace before enqueue. */
+    peerCallerSessionId: z.string().trim().min(1).optional(),
     localId: z.string().min(1).optional(),
     attachments: z.array(AttachmentMetadataSchema).optional(),
     scheduledAt: z.number().int().positive().nullable().optional(),

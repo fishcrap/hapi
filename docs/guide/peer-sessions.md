@@ -12,9 +12,9 @@ The agent does this through five MCP tools that HAPI adds to the session. The sa
 
 | MCP tool | Shell fallback | What it does |
 |----------|----------------|--------------|
-| `list_peers` | `hapi ping-peer --list [--all]` | List peer sessions: id, active, busy/idle, agent, machine, working directory, name. Active sessions only unless `includeInactive` (`--all`). Default 30 rows, max 100. |
+| `list_peers` | `hapi ping-peer --list [--all] [--group]` | List peer sessions: id, active, busy/idle/inactive, agent, machine, working directory, name. The caller's own group members are marked `[member]`, a session held up on a permission or a question `[waiting]`, and one with background tasks `[background]`. Pass `groupOnly: true` (`--group`) to list only the caller's members. Group lists include every matching member unless you supply a limit. Active sessions only unless `includeInactive` (`--all`). Other lists default to 30 rows. An explicit limit can be 1–100. |
 | `search_peers` | `hapi search-peers <query>` | Keyword search across name, summary/displayed title, path, agentSessionId, and id. Not bounded by `list_peers` recency — finds quiet/aged sessions. Dense rows (`a`=active, `i`=inactive). |
-| `inspect_peer` | `hapi inspect-peer <id> [--limit N]` | Read a session's metadata and recent message text (default 30 messages, max 100). Read-only; it never resumes the session. |
+| `inspect_peer` | `hapi inspect-peer <id> [--limit N]` | Read a session's metadata, the permission and question requests it is waiting on (oldest first), and its recent message text (default 30 messages, max 100). Read-only; it never resumes the session and cannot answer a request for it. |
 | `ping_peer` | `hapi ping-peer <id> <message>` | Send a message to another session. |
 | `spawn_peer` | `hapi spawn-peer --dir PATH --name TITLE <message>` | Create a new session and deliver its first message (the remit). |
 
@@ -77,6 +77,7 @@ Pi peers do not report the end of a turn to the calling process, so for them the
 Pass `replyVia: 'hub'` to `ping_peer` or `spawn_peer` (shell: `--receipt hub`) and the waiting is the hub's: when the peer's turn ends, the hub posts the peer's latest reply back into the calling session. `replyVia` takes precedence over `waitForReply`; with neither, no reply is awaited.
 
 - The wait is kept by the hub, so the calling session's process can exit, the runner can restart and the hub can restart, and the reply still arrives. It works for a peer of any agent, Pi included: the hub does not depend on the peer's launcher reporting the end of a turn.
+- When one caller requests receipts for a task and a correction in the same turn, the Hub posts their shared answer once. This includes turns that finish without text and background results that arrive later. The Hub records the caller when it accepts a peer message. An instruction from another peer ends the earlier watch even if the new sender skips receipt registration.
 - The reply is posted once, into the session named by `HAPI_SESSION_ID`, and it wakes that session if it is not running. If the hub cannot wake it, the reply waits for the machine to come back.
 - If the peer later starts another turn on its own (for example, a background job it was waiting on finished) and ends it with a different reply before anyone sends it a new message, the hub posts that reply as a follow-up. A follow-up goes out only when the peer marks the end of its turn, and only while the calling session is still running; it does not wake it.
 - A session can have at most 50 replies waiting at the same time; one more is refused.
@@ -113,11 +114,13 @@ The web and iOS session lists show members under their leader. See [Session list
 
 Resuming a session can give it a new session id. The group follows: a resumed member stays in its group, and the members of a resumed leader stay with it.
 
+After an active member has waited a minute for permission, a plan review or an answer, the Hub posts a `[hapi notice]` to the leader, waking it if necessary. Set `HAPI_MEMBER_WAITING_NOTICE_DELAY_MS` on the Hub to adjust the delay (default 60000 ms, checked about every five seconds). Asynchronous questions that let the agent continue working do not trigger a notice. The leader can check the request ID with `inspect_peer`. The user answers in the member session. If the leader disconnects before reading a queued notice, the Hub retries waking it without creating a duplicate. A member that changes ID during a merge keeps the original notice for an inherited request. `inspect_peer` can follow its old full ID to the current session. OpenCode replacements become available for discovery and manual resume once `/clear` completes.
+
 HAPI records the leader when the session is created, so sessions spawned before this feature, and sessions spawned by a `hapi spawn-peer` run outside a session, are not grouped.
 
 ### Leader skill
 
-Any session that spawns peers leads a group, but how it leads is up to its instructions. The HAPI repository ships a skill, `hapi-group-leader`, that turns a session into a coordinator: it splits your work into tasks, hands each one to a member with `spawn_peer` (in a worktree, waiting for the reply), asks members to answer with any decisions they need from you, a result, and the evidence for it, and reports back to you with a link to each member.
+Any session that spawns peers leads a group, but how it leads is up to its instructions. The HAPI repository ships a skill, `hapi-group-leader`, that turns a session into a coordinator: it splits your work into tasks, hands each one to a member with `spawn_peer` (in a worktree, with the hub waiting for the reply), asks members to answer with any decisions they need from you, a result, and the evidence for it, and reports back to you with a link to each member.
 
 Install it on each machine that runs agents, with the [`skills`](https://github.com/vercel-labs/skills) CLI:
 
@@ -133,11 +136,13 @@ Start a session in the project yourself, then send the skill followed by the wor
 $hapi-group-leader Ship the 0.37 release: fix the login redirect bug, add tests for session groups, update the peer guide.
 ```
 
-If the leader session was restarted while members were working, ask it for a status check: replies it was waiting for are not delivered after a restart, and the skill has it read the members directly.
+The leader asks the Hub to track replies with `replyVia: "hub"`. Check the tool result for confirmation. If only `waitForReply` is available, the caller process may need to stay running. Recover a group after a restart with `list_peers({groupOnly: true, includeInactive: true})` or `hapi ping-peer --list --group --all`.
 
 In the web composer, type `$` to pick the skill from the list. The iOS and Android apps have no skill picker; type the message as shown. A session started before the skill was installed may need a restart to see it.
 
-The skill is a plain `SKILL.md`. To change how your leaders work, edit your installed copy; `npx skills update` replaces it with the published version.
+To use this branch's version, copy `skills/hapi-group-leader` from this checkout into the agent's skill directory. Running `npx skills update` can replace a local copy with the published version.
+
+For a long-running goal, start the leader in a dedicated directory. Put its instructions there and have it read `./leader-notes.md` at startup to recover member links, decisions and outstanding work. The leader maintains these files locally. The Hub stores the receipts.
 
 The leader needs the peer tools, so the skill does not work on a runner with `HAPI_DISABLE_PEER_TOOLS` set.
 

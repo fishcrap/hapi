@@ -43,6 +43,7 @@ import {
 } from '@/claude/utils/displayLinksAuth';
 import {
     INSPECT_PEER_TOOL_DESCRIPTION,
+    LIST_PEERS_GROUP_ONLY_PARAM_DESCRIPTION,
     LIST_PEERS_INCLUDE_INACTIVE_PARAM_DESCRIPTION,
     LIST_PEERS_TOOL_DESCRIPTION,
     PEER_DELIVERY_MODE_DESCRIPTION,
@@ -584,9 +585,10 @@ function createHapiMcpServer(
 
     const listPeersInputSchema: z.ZodTypeAny = z.object({
         limit: z.number().int().min(1).max(100).optional().describe(
-            'Max sessions to return (default 30, max 100). Newest updatedAt first.'
+            'Return up to 1–100 sessions, newest first. Defaults to all matches for groupOnly and 30 otherwise.'
         ),
         includeInactive: z.boolean().optional().describe(LIST_PEERS_INCLUDE_INACTIVE_PARAM_DESCRIPTION),
+        groupOnly: z.boolean().optional().describe(LIST_PEERS_GROUP_ONLY_PARAM_DESCRIPTION),
     });
 
     const searchPeersInputSchema: z.ZodTypeAny = z.object({
@@ -1089,14 +1091,16 @@ function createHapiMcpServer(
             description: LIST_PEERS_TOOL_DESCRIPTION,
             title: 'List Peer Sessions',
             inputSchema: listPeersInputSchema,
-        }, async (args: { limit?: number; includeInactive?: boolean }) => {
+        }, async (args: { limit?: number; includeInactive?: boolean; groupOnly?: boolean }) => {
             logger.debug('[hapiMCP] list_peers');
             try {
-                const limit = args.limit ?? 30;
+                const limit = args.limit ?? (args.groupOnly ? undefined : 30);
                 const includeInactive = args.includeInactive === true;
+                const groupOnly = args.groupOnly === true;
                 const sessions = await listPeerSessions({
-                    limit: peerListFetchLimit(limit, { excludeCaller: true }),
+                    ...(limit === undefined ? {} : { limit: peerListFetchLimit(limit, { excludeCaller: true }) }),
                     includeInactive,
+                    ...(groupOnly ? { groupLeaderId: client.sessionId } : {}),
                 });
                 const peerCount = sessions.filter((session) => session.id !== client.sessionId).length;
                 return {
@@ -1105,9 +1109,10 @@ function createHapiMcpServer(
                             type: 'text' as const,
                             text: formatPeerSessionsList(sessions, {
                                 maxRows: limit,
-                                hasMore: peerCount > limit,
+                                hasMore: limit !== undefined && peerCount > limit,
                                 excludeSessionId: client.sessionId,
                                 includeInactive,
+                                groupOnly,
                             }),
                         },
                     ],

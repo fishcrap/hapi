@@ -426,6 +426,13 @@ describe('pingPeer', () => {
             return { http, result }
         }
 
+        it('attaches the caller to the initial POST even without a receipt or From line', async () => {
+            const { result, http } = send('add a test', caller)
+            await result
+            const submit = http.post.mock.calls.find(([url]) => url.endsWith('/messages'))
+            expect(submit?.[1]).toMatchObject({ text: 'add a test', peerCallerSessionId: caller })
+        })
+
         it.each([
             `From: /sessions/${other}\n\nDone.`,
             `from: /sessions/${other.slice(0, 8)}\nDone.`,

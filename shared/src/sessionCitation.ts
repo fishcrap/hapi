@@ -22,7 +22,7 @@ export const INSPECT_PEER_TOOL_DESCRIPTION =
     'Fires when the user cites a peer via markdown [title](/sessions/<id>), Copy-reference prose ' +
     'See session "…" (/sessions/<id>) for context, or a bare /sessions/<id>. ' +
     'Extract <id> and pass it as sessionIdPrefix. /sessions/<id> is a hub path - do NOT Grep, Glob, or Read it as a local filesystem path. ' +
-    'Read-only: does not resume. Shows machine, cwd, and recent work - call it before messaging a peer you are not already working with. ' +
+    'Read-only: does not resume. Shows machine, cwd, blocking requests (id, tool, kind, time), and recent work - call it before messaging a peer you are not already working with. ' +
     'Prefer this (or `hapi inspect-peer`) over JWT+curl. ' +
     'Never invent peer titles; always use the /sessions/<uuid> from the citation.'
 
@@ -85,9 +85,15 @@ export const PEER_REPLY_VIA_PARAM_DESCRIPTION =
 export const LIST_PEERS_INCLUDE_INACTIVE_PARAM_DESCRIPTION =
     'Also list inactive sessions (default false: active only). Inactive rows are history, not recipients.'
 
+/** Zod `.describe` for list_peers `groupOnly`. */
+export const LIST_PEERS_GROUP_ONLY_PARAM_DESCRIPTION =
+    'Only list this session\'s own group members (default false). Filtered by the hub before the limit.'
+
 /** MCP `list_peers` tool description. */
 export const LIST_PEERS_TOOL_DESCRIPTION =
     'Find a specific peer HAPI session on the same hub/namespace: id, active, busy/idle, flavor, machine, cwd, name. ' +
+    'This session\'s own group members are marked [member]; pass groupOnly=true to list only them. ' +
+    'Active peers blocked on input or permission show [waiting], running background tasks show [background]. ' +
     'Active sessions only unless includeInactive. Uses this session\'s hub credentials - works from runner-spawned agents without being on the hub host. ' +
     'Prefer this over shelling `hapi ping-peer --list`. This is a directory, not a recipient list: ' +
     PEER_CONTACT_RULE

@@ -12,6 +12,7 @@
  * namespace as ping-peer. Callers must not invent parallel auth.
  */
 
+import { resolveDisplayLinksOwningSessionId } from '@/agent/hapiSessionEnv'
 import { existsSync, statSync } from 'node:fs'
 import { posix, resolve as resolvePath, win32 } from 'node:path'
 import axios, { type AxiosInstance } from 'axios'
@@ -152,7 +153,7 @@ function defaultSleep(ms: number): Promise<void> {
 export function parentIdentityFromEnv(
     env: NodeJS.ProcessEnv = process.env
 ): PeerParentIdentity | null {
-    const sessionId = (env.HAPI_SESSION_ID ?? '').trim()
+    const sessionId = resolveDisplayLinksOwningSessionId(env)
     if (!sessionId) {
         return null
     }
@@ -731,6 +732,7 @@ export async function spawnPeer(options: SpawnPeerOptions): Promise<SpawnPeerRes
     try {
         pingResult = await pingPeer({
             sessionId,
+            callerSessionId: parentSessionId || undefined,
             message,
             waitActiveSecs,
             waitForInitialActive: true,

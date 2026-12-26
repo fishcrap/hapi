@@ -1,6 +1,6 @@
 import { Hono } from 'hono'
 import { RegisterSessionReceiptRequestSchema } from '@hapi/protocol'
-import { SessionReceiptLimitError } from '../../sync/sessionReceiptService'
+import { SessionReceiptLimitError, SessionReceiptParentError } from '../../sync/sessionReceiptService'
 import type { SyncEngine } from '../../sync/syncEngine'
 import type { WebAppEnv } from '../middleware/auth'
 import { requireSessionFromParam, requireSyncEngine } from './guards'
@@ -42,6 +42,9 @@ export function createSessionReceiptRoutes(getSyncEngine: () => SyncEngine | nul
             c.status(201)
             return c.json({ receipt })
         } catch (error) {
+            if (error instanceof SessionReceiptParentError) {
+                return c.json({ error: error.message, code: error.code }, 409)
+            }
             if (error instanceof SessionReceiptLimitError) {
                 return c.json({ error: error.message, code: error.code }, 429)
             }

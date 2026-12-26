@@ -18,6 +18,7 @@ type FakeSession = {
     active: boolean
     thinking: boolean
     name: string
+    metadata?: { supersededBySessionId: string }
     agentState: { requests?: Record<string, { tool: string; arguments: unknown; createdAt?: number }> } | null
 }
 
@@ -32,7 +33,7 @@ function harness() {
     internals.historyActionsInFlight = new Set<string>()
 
     const addSession = (id: string, view: Partial<FakeSession> = {}): FakeSession => {
-        store.sessions.getOrCreateSession(id, { path: '/tmp', flavor: 'claude', name: id }, null, 'default', undefined, undefined, undefined, id)
+        store.sessions.getOrCreateSession(id, { path: '/tmp', flavor: 'claude', name: id, ...view.metadata }, null, 'default', undefined, undefined, undefined, id)
         const session: FakeSession = { id, namespace: 'default', active: true, thinking: false, name: id, agentState: null, ...view }
         sessions.set(id, session)
         return session
@@ -96,8 +97,7 @@ function harness() {
     ;(engine as unknown as Record<string, unknown>).releaseSessionEnumerations = () => undefined
 
     engine.sendMessage = async (id, payload) => {
-        if (store.messages.lookupQueuedMessage(id, String(payload.localId ?? '')).status !== 'absent') return
-        store.messages.addMessage(id, { role: 'user', content: { type: 'text', text: payload.text } }, payload.localId ?? undefined)
+        store.addMessageForCurrentSession(id, { role: 'user', content: { type: 'text', text: payload.text } }, payload.localId ?? undefined)
     }
     /** Whether `resumeSession` succeeds; false stands for a machine that cannot start the session now. */
     let resumable = true
@@ -397,6 +397,12 @@ describe('SyncEngine: receipts over the real session cache', () => {
             h.store.messages.addMessage('worker', { role: 'user', content: { type: 'text', text: 'the task' } }, 'task-1')
             h.sessionCache.markMessageQueued('worker', now)
             h.engine.sessionReceipts.register('worker', { parentSessionId: 'home', taskLocalId: 'task-1', kind: 'turn_end' })
+            // A metadata/state update must not turn the cached spinner into a
+            // positive thinking report before the first idle heartbeat.
+            h.engine.handleRealtimeEvent({
+                type: 'session-updated', sessionId: 'worker', namespace: 'default',
+                data: { agentState: { version: 1, value: { requests: {} } } }
+            } as SyncEvent)
             // The worker takes it but keeps saying it is not thinking: a slow start, or a flavour whose flag does not show work.
             h.store.messages.markMessagesInvoked('worker', ['task-1'], now + 100)
             now += 5_000
@@ -421,6 +427,28 @@ describe('SyncEngine: receipts over the real session cache', () => {
         }
     })
 
+    it('returns the final answer when the worker finishes during the queued correction spinner', async () => {
+        const h = realCacheHarness()
+        h.addSession('home')
+        h.addSession('worker')
+        // The store clamps future timestamps to wall time. Keep each event
+        // in the past while staying well inside the 15 second spinner grace.
+        const now = Date.now() - 100
+        h.engine.sessionReceipts.register('worker', { parentSessionId: 'home', taskLocalId: 'task-1', kind: 'turn_end' })
+        h.store.messages.addMessage('worker', { role: 'user', content: { type: 'text', text: 'task' } }, 'task-1', null, now)
+        h.store.recordMessagesConsumed('worker', ['task-1'], now, 'default')
+        h.engine.handleSessionAlive({ sid: 'worker', time: now, thinking: true })
+        h.store.messages.addMessage('worker', { role: 'agent', content: { type: 'text', text: 'Progress only' } }, undefined, null, now + 1)
+        h.store.messages.addMessage('worker', { role: 'user', content: { type: 'text', text: 'correct' } }, 'steer', null, now + 2)
+        h.sessionCache.markMessageQueued('worker', now + 2)
+        h.store.recordMessagesConsumed('worker', ['steer'], now + 3, 'default', { steered: true })
+        h.store.messages.addMessage('worker', { role: 'agent', content: { type: 'text', text: 'Final answer' } }, undefined, null, now + 4)
+        h.engine.handleSessionAlive({ sid: 'worker', time: now + 5, thinking: false })
+        await settle()
+        expect(h.texts('home')).toHaveLength(1)
+        expect(h.texts('home')[0]).toContain('Final answer')
+    })
+
     it('a parent that is resumed under a new id gets the reply on the first try', async () => {
         const h = realCacheHarness()
         h.addSession('home-old', { active: false })
@@ -440,5 +468,66 @@ describe('SyncEngine: receipts over the real session cache', () => {
         expect(h.texts('home-new')).toHaveLength(1)
         expect(h.texts('home-new')[0]).toContain('Finished while the parent was away.')
         expect(h.store.sessionReceipts.get(receipt.id)?.state).toBe('delivered')
+    })
+
+    it('coalesces an original request and a correction from the replacement leader', async () => {
+        const h = harness()
+        h.addSession('old', { active: false, metadata: { supersededBySessionId: 'current' } })
+        h.addSession('current')
+        h.addSession('worker')
+        const service = h.engine.sessionReceipts
+        service.register('worker', { parentSessionId: 'old', taskLocalId: 'first', kind: 'turn_end' })
+        workerTakes(h.store, 'worker', 'first', ['Progress only.'])
+        h.store.messages.addMessage('worker', {
+            role: 'user', content: { type: 'text', text: 'correction' }, meta: { peerCallerSessionId: 'current' }
+        }, 'fix', null, 200)
+        h.store.recordMessagesConsumed('worker', ['fix'], 210, 'default', { steered: true })
+        service.register('worker', { parentSessionId: 'current', taskLocalId: 'fix', kind: 'turn_end' })
+        h.store.messages.addMessage('worker', { role: 'agent', content: { type: 'text', text: 'Final answer.' } }, undefined, null, 215)
+        service.onTurnEndMarker('worker')
+        await settle()
+        expect(h.receipts('current')).toHaveLength(1)
+        expect(h.receipts('current')[0]?.text).toContain('Final answer.')
+        expect(h.receipts('old')).toHaveLength(0)
+        expect(h.store.sessionReceipts.listUnsettled()).toHaveLength(0)
+    })
+
+    it('forwards an autonomous result to a running replacement without waking an archived parent', async () => {
+        const h = harness()
+        h.addSession('home', { active: false, metadata: { supersededBySessionId: 'middle' } })
+        h.store.sessionRedirects.record('middle', 'current', 'default')
+        h.addSession('current')
+        h.addSession('worker')
+        h.engine.sessionReceipts.register('worker', { parentSessionId: 'home', taskLocalId: 'task-1', kind: 'turn_end' })
+        workerTakes(h.store, 'worker', 'task-1', ['Started.'])
+        h.engine.sessionReceipts.onTurnEndMarker('worker')
+        await settle()
+        h.store.messages.addMessage('worker', { role: 'agent', content: { type: 'text', text: 'Background done.' } })
+        h.engine.sessionReceipts.onTurnEndMarker('worker')
+        await settle()
+        expect(h.resumes).toEqual([])
+        expect(h.receipts('home')).toEqual([])
+        expect(h.receipts('current')).toHaveLength(2)
+        expect(h.receipts('current')[1]?.text).toContain('Background done.')
+    })
+
+    it('a reply for a session that an OpenCode /clear replaced starts the replacement, since the old row is not resumed', async () => {
+        const h = harness()
+        h.addSession('home', { active: false, metadata: { supersededBySessionId: 'home-1' } })
+        h.addSession('home-1', { active: false, metadata: { supersededBySessionId: 'home-2' } })
+        h.addSession('home-2', { active: false })
+        h.addSession('worker')
+        h.engine.sessionReceipts.register('worker', { parentSessionId: 'home', taskLocalId: 'task-1', kind: 'turn_end' })
+        workerTakes(h.store, 'worker', 'task-1', ['Done.'])
+
+        h.engine.handleSessionEnd({ sid: 'worker', time: Date.now(), reason: 'completed' })
+        await settle()
+        await sleep(20)
+
+        expect(h.resumes).toEqual(['home-2'])
+        // The service posts to the session the receipt names; the store writes it to the replacement.
+        expect(h.receipts('home')).toEqual([])
+        expect(h.receipts('home-2')[0]?.text).toContain('Done.')
+        expect(h.store.sessionReceipts.listUnsettled()).toEqual([])
     })
 })

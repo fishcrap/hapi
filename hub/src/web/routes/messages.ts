@@ -3,6 +3,7 @@ import { MessagesQuerySchema, QueuedStateRequestSchema, SendMessageRequestSchema
 import type { SyncEngine } from '../../sync/syncEngine'
 import type { WebAppEnv } from '../middleware/auth'
 import { requireSessionFromParam, requireSyncEngine } from './guards'
+import { PEER_MESSAGE_LOCAL_ID_PREFIX } from '../../sync/messageService'
 import { commandPayload, serializeHistoryPreview } from './historyPreview'
 
 export function createMessagesRoutes(getSyncEngine: () => SyncEngine | null): Hono<WebAppEnv> {
@@ -189,8 +190,20 @@ export function createMessagesRoutes(getSyncEngine: () => SyncEngine | null): Ho
             return c.json({ error: 'Message requires text or attachments' }, 400)
         }
 
+        // Receipt registration is a later, optional request. Record the
+        // caller before a fast worker can consume and finish the steer.
+        let peerCallerSessionId: string | undefined
+        if (parsed.data.peerCallerSessionId) {
+            if (!parsed.data.localId?.startsWith(PEER_MESSAGE_LOCAL_ID_PREFIX)) {
+                return c.json({ error: 'A peer caller requires a peer message ID' }, 400)
+            }
+            const caller = engine.resolveSessionAccess(parsed.data.peerCallerSessionId, c.get('namespace'), { followRedirects: true })
+            if (!caller.ok) return c.json({ error: 'Peer caller not found' }, 404)
+            peerCallerSessionId = caller.sessionId
+        }
         await engine.sendMessage(sessionId, {
             text: parsed.data.text,
+            ...(peerCallerSessionId ? { peerCallerSessionId } : {}),
             localId: parsed.data.localId,
             attachments: parsed.data.attachments,
             sentFrom: 'webapp',

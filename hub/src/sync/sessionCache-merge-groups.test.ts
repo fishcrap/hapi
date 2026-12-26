@@ -20,10 +20,28 @@ function setup() {
     const leaderOf = (sessionId: string) =>
         (store.sessions.getSessionByNamespace(sessionId, 'default')?.metadata as { groupLeaderId?: string } | null)
             ?.groupLeaderId
-    return { cache, make, leaderOf }
+    return { store, cache, make, leaderOf }
 }
 
 describe('mergeSessions keeps session groups together', () => {
+    it('retains the completed clear destination when native dedup removes the original leader', async () => {
+        const { store, cache, make, leaderOf } = setup()
+        const current = make('current')
+        const old = cache.getOrCreateSession('old', {
+            path: '/tmp/project', host: 'localhost', flavor: 'opencode', supersededBySessionId: current.id
+        }, null, 'default')
+        const worker = make('worker', old.id)
+        const survivor = make('native-survivor')
+        const receipt = store.sessionReceipts.insert({
+            childSessionId: worker.id, parentSessionId: old.id, taskLocalId: 'one', kind: 'turn_end', now: Date.now()
+        })
+        await cache.mergeSessions(old.id, survivor.id, 'default')
+        expect(leaderOf(worker.id)).toBe(current.id)
+        expect(cache.getSession(worker.id)?.metadata?.groupLeaderId).toBe(current.id)
+        expect(store.sessionReceipts.get(receipt.id)?.parentSessionId).toBe(current.id)
+        expect(store.sessionRedirects.resolve(old.id, 'default')).toBe(survivor.id)
+    })
+
     it('keeps a replaced member in its group', async () => {
         const { cache, make, leaderOf } = setup()
         const leader = make('leader')

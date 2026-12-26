@@ -747,6 +747,93 @@ describe('SessionReceiptService: what the child reports itself', () => {
         expect(h.sent).toHaveLength(2)
     })
 
+    it.each(['late', 'none'])('separates a steer from another sender with %s registration', async mode => {
+        const h = makeHarness()
+        for (const id of ['home', 'other', 'worker']) session(h, id)
+        h.service.register('worker', request())
+        childTakes(h, 'worker', 'task-1', ['Status for home.'])
+        h.store.messages.addMessage('worker', {
+            role: 'user', content: { type: 'text', text: 'B asks' }, meta: { peerCallerSessionId: 'other' }
+        }, 'ping-peer-b', null, 600)
+        h.store.recordMessagesConsumed('worker', ['ping-peer-b'], 605, 'default', { steered: true })
+        h.store.messages.addMessage('worker', { role: 'agent', content: { type: 'text', text: 'Other result.' } }, undefined, null, 610)
+        h.store.messages.addMessage('worker', { role: 'agent', content: { type: 'event', data: { type: 'ready' } } }, undefined, null, 620)
+        h.service.onTurnEndMarker('worker')
+        await settle()
+        if (mode === 'late') {
+            // No further heartbeat or ready marker is needed after late registration.
+            h.service.register('worker', { ...request('other'), taskLocalId: 'ping-peer-b' })
+            await settle()
+        }
+        expect(h.sent.filter(row => row.text.includes('Other result.')).map(row => row.sessionId))
+            .toEqual(mode === 'late' ? ['other'] : [])
+        expect(h.sent[0]?.text).toContain('Status for home.')
+    })
+
+    it.each([false, true])('coalesces empty replies and later follow-ups, progress before steer: %s', async progress => {
+        const h = makeHarness()
+        session(h, 'home')
+        session(h, 'worker')
+        h.service.register('worker', request())
+        childTakes(h, 'worker', 'task-1', progress ? ['In progress.'] : [])
+        for (const [id, at] of [['fix-1', 600], ['fix-2', 605]] as const) {
+            h.store.messages.addMessage('worker', { role: 'user', content: { type: 'text', text: id } }, id, null, at)
+            h.store.recordMessagesConsumed('worker', [id], at, 'default', { steered: true })
+            h.service.register('worker', { ...request(), taskLocalId: id })
+        }
+        h.service.onTurnEndMarker('worker')
+        await settle()
+        expect(h.sent).toHaveLength(1)
+        expect(h.sent[0]?.text).toContain('stopped without replying')
+        h.store.messages.addMessage('worker', { role: 'agent', content: { type: 'text', text: 'Finally done.' } }, undefined, null, 620)
+        h.service.onTurnEndMarker('worker')
+        await settle()
+        expect(h.sent).toHaveLength(2)
+        expect(h.sent[1]?.text).toContain('Finally done.')
+        expect(h.store.sessionReceipts.listUnsettled()).toHaveLength(0)
+    })
+
+    it('ends the first watch when another parent registers a steer in the still-open turn', async () => {
+        const h = makeHarness()
+        for (const id of ['home', 'other', 'worker']) session(h, id)
+        h.service.register('worker', request())
+        childTakes(h, 'worker', 'task-1', ['Initial status.'])
+        h.store.messages.addMessage('worker', { role: 'user', content: { type: 'text', text: 'different assignment' } }, 'task-2', null, 600)
+        h.store.recordMessagesConsumed('worker', ['task-2'], 605, 'default', { steered: true })
+        h.service.register('worker', { ...request('other'), taskLocalId: 'task-2' })
+        h.store.messages.addMessage('worker', { role: 'agent', content: { type: 'text', text: 'Only for other.' } }, undefined, null, 610)
+        h.service.onTurnEndMarker('worker')
+        await settle()
+        expect(h.sent.filter(row => row.text.includes('Only for other.')).map(row => row.sessionId)).toEqual(['other'])
+    })
+
+    it.each([true, false])('does not forward another caller’s steer after turn end (ready marker: %s)', async (marker) => {
+        const h = makeHarness()
+        for (const id of ['home', 'other', 'worker']) session(h, id)
+        h.service.register('worker', request())
+        childTakes(h, 'worker', 'task-1', ['First task done.'])
+        if (marker) {
+            h.store.messages.addMessage('worker', { role: 'agent', content: { type: 'event', data: { type: 'ready' } } }, undefined, null, 510)
+        }
+        beat(h, 'worker', true)
+        beat(h, 'worker', false)
+        await settle()
+
+        // An autonomous turn starts. Someone else supplies a new prompt inside it.
+        h.store.messages.addMessage('worker', { role: 'agent', content: { type: 'text', text: 'Back at work.' } }, undefined, null, 600)
+        h.store.messages.addMessage('worker', { role: 'user', content: { type: 'text', text: 'new question' } }, 'other-task', null, 610)
+        h.store.recordMessagesConsumed('worker', ['other-task'], 620, 'default', { steered: true })
+        h.service.register('worker', { ...request('other'), taskLocalId: 'other-task' })
+        h.store.messages.addMessage('worker', { role: 'agent', content: { type: 'text', text: 'Other result.' } }, undefined, null, 630)
+        h.store.messages.addMessage('worker', { role: 'agent', content: { type: 'event', data: { type: 'ready' } } }, undefined, null, 640)
+        h.service.onTurnEndMarker('worker')
+        await settle()
+        h.service.sweep()
+        await settle()
+        expect(h.sent.map(row => row.sessionId)).toEqual(['home', 'other'])
+        expect(h.sent[1]?.text).toContain('Other result.')
+    })
+
     it('a follow-up stops at a later prompt with no text, and a reply that comes back to an earlier one still goes out', async () => {
         const h = makeHarness()
         session(h, 'home')
@@ -929,6 +1016,45 @@ describe('SessionReceiptService across a hub restart', () => {
     }
     afterEach(() => {
         for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true })
+    })
+
+    it('coalesces receipts for the same answer across a steer, retry and restart, but keeps later tasks', async () => {
+        const dbPath = restartableDir()
+        const h = makeHarness({ dbPath, wake: () => false })
+        for (const id of ['home', 'worker']) session(h, id)
+        h.sessions.get('home')!.active = false
+        const original = h.service.register('worker', request())
+        childTakes(h, 'worker', 'task-1', ['Working.'])
+        h.store.messages.addMessage('worker', { role: 'user', content: { type: 'text', text: 'also verify' } }, 'fix', null, 600)
+        h.store.recordMessagesConsumed('worker', ['fix'], 605, 'default', { steered: true })
+        const correction = h.service.register('worker', { ...request(), taskLocalId: 'fix' })
+        h.store.messages.addMessage('worker', { role: 'agent', content: { type: 'text', text: 'Verified.' } }, undefined, null, 610)
+        h.service.onTurnEndMarker('worker')
+        await settle()
+        expect(h.sent).toHaveLength(0)
+        h.service.dispose()
+        h.store.close()
+        const after = makeHarness({ dbPath })
+        for (const id of ['home', 'worker']) session(after, id)
+        after.service.sweep()
+        after.fire()
+        await settle()
+        expect(after.sent).toHaveLength(1)
+        expect(after.sent[0]?.text).toContain('Verified.')
+        for (const receipt of [original, correction]) {
+            expect(after.store.sessionReceipts.get(receipt.id)?.state).toBe('delivered')
+        }
+        after.store.messages.addMessage('worker', { role: 'agent', content: { type: 'text', text: 'Background result.' } }, undefined, null, 620)
+        after.service.onTurnEndMarker('worker')
+        await settle()
+        expect(after.sent).toHaveLength(2)
+        after.service.register('worker', { ...request(), taskLocalId: 'fresh' })
+        childTakes(after, 'worker', 'fresh', ['Verified.'], 700)
+        after.service.onTurnEndMarker('worker')
+        await settle()
+        expect(after.sent).toHaveLength(3)
+        after.service.dispose()
+        after.store.close()
     })
 
     it('a follow-up waiting to retry when the hub went down goes out once the caller is back', async () => {
@@ -1279,6 +1405,39 @@ describe('computeSessionReceiptOutcome', () => {
             type: 'died',
             reason: 'it stopped before replying'
         })
+    })
+
+    it('keeps a confirmed mid-turn correction in the original receipt across restart, then stops at a queued task', () => {
+        const dir = mkdtempSync(join(tmpdir(), 'hapi-receipt-steer-'))
+        const dbPath = join(dir, 'hub.db')
+        try {
+            const h = makeHarness({ dbPath })
+            session(h, 'worker')
+            childTakes(h, 'worker', 'task-a', ['Progress only'], 100)
+            const prompt = { role: 'user', content: { type: 'text', text: 'Correction' }, meta: { sentFrom: 'webapp' } }
+            h.store.messages.addMessage('worker', prompt, 'correction', null, 150)
+            h.store.recordMessagesConsumed('worker', ['correction'], 160, 'default', { steered: true })
+            h.store.recordMessagesConsumed('worker', ['correction'], 170, 'default')
+            h.service.dispose()
+            h.store.close()
+
+            const store = new Store(dbPath)
+            try {
+                store.messages.addMessage('worker', { role: 'agent', content: { type: 'text', text: 'Final answer' } }, undefined, null, 200)
+                store.messages.addMessage('worker', prompt, 'task-b', null, 205)
+                store.recordMessagesConsumed('worker', ['task-b'], 210, 'default')
+                store.recordMessagesConsumed('worker', ['task-b'], 215, 'default', { steered: true })
+                store.messages.addMessage('worker', { role: 'agent', content: { type: 'text', text: 'Unrelated' } }, undefined, null, 220)
+                for (const taskLocalId of ['task-a', 'correction']) {
+                    expect(computeSessionReceiptOutcome(store, { childSessionId: 'worker', taskLocalId, childActive: true }))
+                        .toEqual({ type: 'replied', text: 'Final answer' })
+                }
+            } finally {
+                store.close()
+            }
+        } finally {
+            rmSync(dir, { recursive: true, force: true })
+        }
     })
 
     it('never attributes a preceding turn’s answer to a task queued before that answer landed', () => {

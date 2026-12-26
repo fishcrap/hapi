@@ -6,7 +6,9 @@ import { dirname } from 'node:path'
 import { MachineStore } from './machineStore'
 import { MessageStore } from './messageStore'
 import { addMessage } from './messages'
-import { decodeMessageContent } from './contentCodec'
+import { resolveMessageTargetChain } from './messageTarget'
+import { decodeMessageContent, encodeMessageContent } from './contentCodec'
+import { isObject } from '@hapi/protocol'
 import { isUserInputMessage } from './sessionUserActivity'
 import { clearCachedStatements } from './statementCache'
 import { backfillLastUserMessageAt } from './sessionUserActivity'
@@ -196,7 +198,7 @@ export class Store {
         localIds: string[],
         invokedAt: number,
         namespace: string,
-        options?: { agentDelivered?: boolean; activityAt?: number }
+        options?: { agentDelivered?: boolean; activityAt?: number; steered?: boolean }
     ): { updatedAt: number; consumed: number } {
         const activityAt = options?.activityAt ?? invokedAt
         return this.db.transaction(() => {
@@ -208,13 +210,24 @@ export class Store {
             const pending = localIds.length === 0
                 ? []
                 : this.db.prepare(
-                    `SELECT content FROM messages
+                    `SELECT id, content FROM messages
                      WHERE session_id = ? AND local_id IN (${placeholders})
                        AND invoked_at IS NULL`
-                ).all(sessionId, ...localIds) as Array<{ content: string | Uint8Array }>
-            const operatorPrompts = pending.filter(
-                (row) => isUserInputMessage(decodeMessageContent(row.content))
-            ).length
+                ).all(sessionId, ...localIds) as Array<{ id: string; content: string | Uint8Array }>
+            let operatorPrompts = 0
+            for (const row of pending) {
+                const content = decodeMessageContent(row.content)
+                if (isUserInputMessage(content)) operatorPrompts++
+                // Only a successful runner ACK proves that this prompt joined the current
+                // turn. Store that fact with the message, even if its receipt is registered
+                // after the ACK. Replays never change already-invoked rows.
+                if (options?.steered && options.agentDelivered !== false && isObject(content) && content.role === 'user') {
+                    const meta = isObject(content.meta) ? content.meta : {}
+                    const encoded = encodeMessageContent({ ...content, meta: { ...meta, hapiTurnContinuation: true } })
+                    this.db.prepare('UPDATE messages SET content = ? WHERE session_id = ? AND id = ?')
+                        .run(encoded, sessionId, row.id)
+                }
+            }
             const changes = this.messages.markMessagesInvoked(sessionId, localIds, invokedAt, options)
             if (changes > 0) {
                 this.sessions.touchSessionUpdatedAt(sessionId, activityAt, namespace)
@@ -281,6 +294,18 @@ export class Store {
         })()
     }
 
+    /** Empty when the source is gone, null for an invalid successor chain. */
+    getMessageTargetChain(sessionId: string) {
+        const query = this.db.prepare('SELECT namespace, metadata FROM sessions WHERE id = ?')
+        const read = (id: string) => {
+            const row = query.get(id) as { namespace: string; metadata: string | null } | undefined
+            return row && { id, namespace: row.namespace, metadata: row.metadata ? JSON.parse(row.metadata) as unknown : null }
+        }
+        const source = read(sessionId)
+        if (!source) return []
+        return resolveMessageTargetChain(source, read, this.sessionRedirects)
+    }
+
     /** Resolve a durable OpenCode clear reservation and insert in one SQLite transaction. */
     addMessageForCurrentSession(
         sessionId: string,
@@ -289,22 +314,10 @@ export class Store {
         scheduledAt?: number | null
     ): { sessionId: string; message: StoredMessage; inserted: boolean } {
         return this.db.transaction(() => {
-            const row = this.db.prepare('SELECT namespace, metadata FROM sessions WHERE id = ?').get(sessionId) as { namespace: string; metadata: string | null } | undefined
-            if (!row) throw new Error('Message source session not found')
-            let targetSessionId = sessionId
-            if (row?.metadata) {
-                const metadata = JSON.parse(row.metadata) as { opencodeClearOperation?: { replacementSessionId?: string; state?: string }, supersededBySessionId?: string }
-                targetSessionId = metadata.supersededBySessionId
-                    ?? (metadata.opencodeClearOperation?.state !== 'aborted'
-                        ? metadata.opencodeClearOperation?.replacementSessionId
-                        : undefined)
-                    ?? sessionId
-            }
-            if (targetSessionId !== sessionId) {
-                const target = this.db.prepare('SELECT 1 FROM sessions WHERE id = ? AND namespace = ?')
-                    .get(targetSessionId, row.namespace)
-                if (!target) throw new Error('OpenCode clear redirect target is unavailable in the source namespace')
-            }
+            const chain = this.getMessageTargetChain(sessionId)
+            if (chain?.length === 0) throw new Error('Message source session not found')
+            if (!chain) throw new Error('OpenCode clear redirect target is unavailable in the source namespace')
+            const targetSessionId = chain[chain.length - 1]!.id
             const alreadyExists = localId
                 ? Boolean(this.db.prepare('SELECT 1 FROM messages WHERE session_id = ? AND local_id = ? LIMIT 1')
                     .get(targetSessionId, localId))

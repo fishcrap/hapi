@@ -23,6 +23,7 @@ import { randomUUID } from 'node:crypto'
 import type { Store, CancelQueuedMessageResult } from '../store'
 import { EventPublisher } from './eventPublisher'
 import { JOB_WAKE_MESSAGE_LOCAL_ID_PREFIX } from './sessionJobWake'
+import { isGroupMemberWaitingLocalId } from './groupMemberWaitingNotice'
 import type { InputTranslationService } from './inputTranslation'
 
 type StoredMessageForDelivery = ReturnType<Store['messages']['getMessages']>[number]
@@ -973,6 +974,7 @@ export class MessageService {
         payload: {
             text: string
             localId?: string | null
+            peerCallerSessionId?: string
             attachments?: AttachmentMetadata[]
             sentFrom?: 'telegram-bot' | 'webapp' | 'hapi-system'
             scheduledAt?: number | null
@@ -1037,6 +1039,7 @@ export class MessageService {
         payload: {
             text: string
             localId?: string | null
+            peerCallerSessionId?: string
             attachments?: AttachmentMetadata[]
             sentFrom?: 'telegram-bot' | 'webapp' | 'hapi-system'
             scheduledAt?: number | null
@@ -1073,6 +1076,7 @@ export class MessageService {
             meta: {
                 sentFrom,
                 deliveryMode,
+                ...(payload.peerCallerSessionId ? { peerCallerSessionId: payload.peerCallerSessionId } : {}),
                 // `translatedFrom`: what the user typed; `content.text` holds the English
                 // sent to the agent. `translationFailed`: the provider failed, so the
                 // original text was sent as-is.
@@ -1186,6 +1190,7 @@ export class MessageService {
                 && !id.startsWith(PEER_MESSAGE_LOCAL_ID_PREFIX)
                 && !id.startsWith(JOB_WAKE_MESSAGE_LOCAL_ID_PREFIX)
                 && !isSessionReceiptMessageLocalId(id)
+                && !isGroupMemberWaitingLocalId(id)
             )
         if (localIds.length === 0) return null
         // `agentDelivered: false` because that is simply what happened: the

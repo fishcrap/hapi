@@ -72,9 +72,9 @@ function createApp(opts: {
     const getMessageContext = opts.getMessageContext ?? (() => null)
 
     const engine = {
-        resolveSessionAccess: () => ({
+        resolveSessionAccess: (id: string) => id === 'foreign' ? { ok: false, reason: 'access-denied' } : ({
             ok: true,
-            sessionId: 'session-1',
+            sessionId: id === 'caller' ? id : 'session-1',
             session: {
                 id: 'session-1', active: opts.active !== false,
                 agentState: opts.pendingCallId ? { requests: { request: { toolCallId: opts.pendingCallId } } } : null
@@ -318,6 +318,20 @@ describe('POST /api/sessions/:id/messages — #2 scheduledAt upper bound', () =>
 })
 
 describe('POST /api/sessions/:id/messages — deliveryMode', () => {
+    it('validates the peer caller before dispatch, including when no receipt was requested', async () => {
+        const { app, sentMessages } = createApp({})
+        const post = (peerCallerSessionId: string, localId = 'ping-peer-1') => app.request('/api/sessions/session-1/messages', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ text: 'correction', localId, peerCallerSessionId })
+        })
+        expect((await post('foreign')).status).toBe(404)
+        expect((await post('caller', 'ordinary')).status).toBe(400)
+        expect(sentMessages).toHaveLength(0)
+        expect((await post('caller')).status).toBe(200)
+        expect(sentMessages[0]?.payload).toMatchObject({ peerCallerSessionId: 'caller' })
+    })
+
     it('forwards an immediate steer intent to the hub', async () => {
         const { app, sentMessages } = createApp({})
 

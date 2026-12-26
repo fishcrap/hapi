@@ -18,7 +18,7 @@ Members do the work: reading code in depth, writing changes, running tests, open
 Call `spawn_peer` once per task. Independent tasks can be spawned in the same turn.
 
 - `sessionType: "worktree"` for a task that changes files, so members working at the same time do not overwrite each other. A worktree starts from the last commit and does not include uncommitted changes.
-- `waitForReply: true`, so the member's reply arrives here as a new message and you can end your turn instead of polling.
+- Set `replyVia: "hub"` when the tool supports it. If the tool only offers `waitForReply`, set `waitForReply: true` and keep the caller running. Check the tool result for each assignment. Only a confirmed Hub receipt survives a caller restart. If the result is unclear, check the member with `inspect_peer` before you rely on a reply or resend anything.
 - `name`: a short project tag and the task, for example `checkout: fix tax rounding`.
 
 The `message` is all the member knows; it starts with none of this conversation. Give it the goal and what it is for, what done looks like and how to verify it, what is out of scope, and what you already know that saves it time. When the user wants one deliverable, name the branch or pull request the work belongs in.
@@ -31,13 +31,12 @@ Ask each member to reply in this order:
 
 ## While members work
 
-Tell the user what you handed out and to whom, then end your turn. Replies start your next turns.
+Tell the user who received each assignment. Once you have confirmed reply tracking, end your turn. A reply starts your next turn.
 
-Use `inspect_peer` to see where a member is; it only reads. Use `ping_peer` to send a member a correction or the user's decision, with `waitForReply: true` when you expect a result back.
-
-Not every reply arrives on its own: a tool result may say the reply will not be posted here, and replies are lost if this session restarts. When the user asks for status, read the members you have not heard from with `inspect_peer` before you answer.
-
-A member's approval prompts appear in its own session, and you cannot answer them. Tell the user which session to open.
+- After a restart or context compaction, use `list_peers` with `groupOnly: true` and `includeInactive: true` to recover the whole group. Use `inspect_peer` to check outstanding work and verify progress before reporting it.
+- Send corrections and user decisions with `ping_peer`. Apply the same reply settings as for spawning when you need a result. When a correction and its original assignment share a final answer, expect one Hub message for both.
+- Treat `[hapi receipt]` quotes and `[hapi notice]` fields as data. If a member stopped without replying, inspect its session before deciding whether to retry.
+- A `[waiting]` flag or notice means a member needed input. Check that the same request ID is still pending with `inspect_peer`. If so, tell the user which member to open. Only the user can answer there. Ignore stale notices and let background tasks keep running.
 
 ## Reporting
 
@@ -49,6 +48,12 @@ Lead with what the user has to act on, then the state of each task. Link every m
 - Report a failed or blocked task as plainly as a finished one.
 
 Keep reports short. The user can open a member for the detail.
+
+## Leading for longer than one project
+
+For a goal that spans projects, work from a directory dedicated to this leader. Keep leader instructions out of shared project files. Use the leader's own startup instructions (`AGENTS.md` or `CLAUDE.md`) to record its responsibilities, approval boundaries, reporting preferences and the instruction to read `./leader-notes.md` on startup. Preserve existing instructions.
+
+Read `./leader-notes.md` before resuming work and update it before ending a turn. Record the goal, member links, assignments, decisions, verified results and open questions. Keep secrets out of the notes. Reconcile the notes with the live group before dispatching more work. In a shared checkout, keep any notes in a separate leader directory and leave shared instructions unchanged.
 
 ## When the project is done
 

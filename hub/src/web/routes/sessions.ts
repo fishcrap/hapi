@@ -218,6 +218,31 @@ function estimateBase64Bytes(base64: string): number {
     return Math.floor((len * 3) / 4) - padding
 }
 
+// Existing members keep the leader id they were spawned under. Follow completed
+// clears backwards within this namespace, even when the old rows are inactive.
+function groupLeaderIds(sessions: Session[], current: string, engine: SyncEngine, namespace: string): Set<string> {
+    const existing = new Set(sessions.map(session => session.id))
+    const predecessors = new Map<string, string[]>()
+    for (const session of sessions) {
+        let next = session.metadata?.supersededBySessionId
+        if (!next) continue
+        if (!existing.has(next)) {
+            // The replacement may itself have been merged away after /clear.
+            const access = engine.resolveSessionAccess(next, namespace, { followRedirects: true })
+            if (!access.ok) continue
+            next = access.sessionId
+        }
+        const ids = predecessors.get(next) ?? []
+        ids.push(session.id)
+        predecessors.set(next, ids)
+    }
+    const ids = new Set([current])
+    for (const id of ids) {
+        for (const previous of predecessors.get(id) ?? []) ids.add(previous)
+    }
+    return ids
+}
+
 export function createSessionsRoutes(
     getSyncEngine: () => SyncEngine | null,
     options: SessionsRouteOptions = {}
@@ -238,11 +263,26 @@ export function createSessionsRoutes(
             ? Math.min(500, Math.max(1, Math.floor(parsedLimit)))
             : null
         const order = c.req.query('order')
-        // Peer discovery lists live sessions only, filtered before limit truncation.
+        // Peer discovery filters live sessions and group membership before limit truncation.
         const activeOnly = c.req.query('active') === 'true'
+        const groupLeaderId = c.req.query('groupLeaderId')?.trim() || null
 
-        let sessionRecords = engine.getSessionsByNamespace(namespace)
-            .filter((session) => !activeOnly || session.active)
+        const allSessions = engine.getSessionsByNamespace(namespace)
+        const leaders = groupLeaderId ? groupLeaderIds(allSessions, groupLeaderId, engine, namespace) : null
+        // A preallocated OpenCode row inherits the member's group before it
+        // may run. Omit it from peer discovery until the source releases it.
+        const reserved = new Set<string>()
+        if (groupLeaderId || order === 'updatedAt') {
+            for (const source of allSessions) {
+                const operation = source.metadata?.opencodeClearOperation
+                if (operation?.replacementSessionId && operation.state !== 'completed' && operation.state !== 'aborted') {
+                    reserved.add(operation.replacementSessionId)
+                }
+            }
+        }
+        let sessionRecords = allSessions
+            .filter((session) => !reserved.has(session.id) && (!activeOnly || session.active)
+                && (!leaders || leaders.has(session.metadata?.groupLeaderId ?? '')))
             .sort((a, b) => {
                 // Peer discovery wants newest activity first before limit truncation.
                 if (order === 'updatedAt') {
@@ -270,6 +310,8 @@ export function createSessionsRoutes(
                 // Same allocator as SSE emits — equal-ms terminal patches stay applyable.
                 attachedJobUpdatedAt: attachedJobVersions.get(session.id) ?? 0
             })
+            // Project the current id only in this scoped result. Keep the versioned row intact.
+            if (groupLeaderId && summary.metadata) summary.metadata.groupLeaderId = groupLeaderId
             return {
                 ...summary,
                 futureScheduledMessageCount: scheduledCounts.get(session.id) ?? 0,

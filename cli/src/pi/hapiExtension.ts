@@ -13,6 +13,8 @@ import {
     PEER_DELIVERY_MODE_DESCRIPTION,
     PEER_WAKE_PARAM_DESCRIPTION,
     PEER_WAIT_FOR_REPLY_PARAM_DESCRIPTION,
+    PEER_REPLY_VIA_PARAM_DESCRIPTION,
+    LIST_PEERS_GROUP_ONLY_PARAM_DESCRIPTION,
     LIST_PEERS_INCLUDE_INACTIVE_PARAM_DESCRIPTION,
 } from '@hapi/protocol/sessionCitation';
 import packageJson from '../../package.json';
@@ -254,7 +256,8 @@ export default function hapiPiExtension(pi) {
                 message: Type.String({ minLength: 1, description: 'Message text to deliver to the target session' }),
                 deliveryMode: Type.Optional(Type.String({ description: ${JSON.stringify(PEER_DELIVERY_MODE_DESCRIPTION)} })),
                 wake: Type.Optional(Type.Boolean({ description: ${JSON.stringify(PEER_WAKE_PARAM_DESCRIPTION)} })),
-                waitForReply: Type.Optional(Type.Boolean({ description: ${JSON.stringify(PEER_WAIT_FOR_REPLY_PARAM_DESCRIPTION)} }))
+                waitForReply: Type.Optional(Type.Boolean({ description: ${JSON.stringify(PEER_WAIT_FOR_REPLY_PARAM_DESCRIPTION)} })),
+                replyVia: Type.Optional(Type.String({ enum: ['hub', 'caller'], description: ${JSON.stringify(PEER_REPLY_VIA_PARAM_DESCRIPTION)} }))
             }),
             async execute(_toolCallId, params, third, _fourth, fifth) {
                 return await executePeerTool('ping_peer', params, extractSignal(third, fifth));
@@ -266,8 +269,9 @@ export default function hapiPiExtension(pi) {
             label: 'List Peer Sessions',
             description: ${JSON.stringify(LIST_PEERS_TOOL_DESCRIPTION)},
             parameters: Type.Object({
-                limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 100, description: 'Max sessions to return (default 30, max 100). Newest updatedAt first.' })),
-                includeInactive: Type.Optional(Type.Boolean({ description: ${JSON.stringify(LIST_PEERS_INCLUDE_INACTIVE_PARAM_DESCRIPTION)} }))
+                limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 100, description: 'Return up to 1–100 sessions, newest first. Defaults to all matches for groupOnly and 30 otherwise.' })),
+                includeInactive: Type.Optional(Type.Boolean({ description: ${JSON.stringify(LIST_PEERS_INCLUDE_INACTIVE_PARAM_DESCRIPTION)} })),
+                groupOnly: Type.Optional(Type.Boolean({ description: ${JSON.stringify(LIST_PEERS_GROUP_ONLY_PARAM_DESCRIPTION)} }))
             }),
             async execute(_toolCallId, params, third, _fourth, fifth) {
                 return await executePeerTool('list_peers', params, extractSignal(third, fifth));
@@ -305,7 +309,8 @@ export default function hapiPiExtension(pi) {
                 effort: Type.Optional(Type.String({ description: 'Effort override' })),
                 sessionType: Type.Optional(Type.String({ description: 'simple or worktree' })),
                 permissionMode: Type.Optional(Type.String({ description: 'Permission mode for the new session' })),
-                waitForReply: Type.Optional(Type.Boolean({ description: ${JSON.stringify(PEER_WAIT_FOR_REPLY_PARAM_DESCRIPTION)} }))
+                waitForReply: Type.Optional(Type.Boolean({ description: ${JSON.stringify(PEER_WAIT_FOR_REPLY_PARAM_DESCRIPTION)} })),
+                replyVia: Type.Optional(Type.String({ enum: ['hub', 'caller'], description: ${JSON.stringify(PEER_REPLY_VIA_PARAM_DESCRIPTION)} }))
             }),
             async execute(_toolCallId, params, third, _fourth, fifth) {
                 return await executePeerTool('spawn_peer', params, extractSignal(third, fifth));
