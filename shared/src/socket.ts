@@ -11,6 +11,8 @@ export const CODEX_HISTORY_APPEND_LIMIT = 64
 
 export const CodexHistoryMessageSchema = z.object({
     localId: z.string().min(1),
+    /** Native input immediately preceding a recovered output in the same turn. */
+    inputLocalId: z.string().min(1).optional(),
     message: z.object({
         role: z.enum(['user', 'agent']),
         content: z.unknown(),

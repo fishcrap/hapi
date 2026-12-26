@@ -99,6 +99,81 @@ async function fixture() {
     return { queue, consumed, uncertain, mirror, directory, ...server };
 }
 
+it('reasserts the original batch when acceptance races the cancel update RPC', async () => {
+    const f = await fixture();
+    await f.queue.enqueue('ping-peer-A', text('A'), false, 'leader');
+    await f.queue.enqueue('ping-peer-B', text('B'), false, 'leader');
+    let accepting: Promise<unknown> | undefined;
+    f.overrides.set('thread/queue/update', () => {
+        accepting = f.queue.committed(f.native[0].clientUserMessageId, combined('A', 'B'));
+        throw new Error('queued submission not found: native-1');
+    });
+    expect(await f.queue.cancel('ping-peer-B')).toBe('consumed');
+    expect(f.consumed.mock.calls.length).toBeGreaterThan(0);
+    expect(f.consumed.mock.calls.at(-1)?.[0]).toEqual(['ping-peer-A', 'ping-peer-B']);
+    await accepting;
+});
+
+it('reasserts all consumed members before replying to a single cancellation', async () => {
+    const f = await fixture();
+    await f.queue.enqueue('ping-peer-A', text('A'), false, 'leader');
+    await f.queue.enqueue('ping-peer-B', text('B'), false, 'leader');
+    const accepting = f.queue.committed(f.native[0].clientUserMessageId, combined('A', 'B'));
+    expect(await f.queue.cancel('ping-peer-A')).toBe('consumed');
+    await accepting;
+    expect(f.consumed.mock.calls.every(call => call[0].length === 2)).toBe(true);
+    expect(f.consumed.mock.calls.length).toBeGreaterThan(1);
+});
+
+it('can suspend a restored standalone entry after a crash before the re-add ACK', async () => {
+    const f = await fixture();
+    const ledger = join(f.directory, 'ledger.json');
+    const snapshot = join(f.directory, 'crash.json');
+    await f.queue.enqueue('standalone', text('input'));
+    f.overrides.set('turn/steer', () => { throw new Error('turn ended'); });
+    f.overrides.set('thread/queue/add', async () => {
+        await writeFile(snapshot, await readFile(ledger));
+        const submission = { id: 'restored', input: text('input'), clientUserMessageId: 'standalone' };
+        f.native.push(submission);
+        return { queuedSubmission: submission };
+    });
+    expect((await f.queue.steer('standalone', 'turn')).steered).toBe(false);
+    const reboot = new SharedCodexQueue(f.client, 'thread', snapshot, f.consumed, f.uncertain);
+    await reboot.load();
+    await reboot.suspend();
+    expect(f.native).toHaveLength(0);
+    expect(reboot.state('standalone')).toBe('released');
+});
+
+it('retains the exact native membership when redelivered individually after a lost batch ACK', async () => {
+    const f = await fixture();
+    await f.queue.enqueue('ping-peer-A', text('A'), false, 'leader');
+    await f.queue.enqueue('ping-peer-B', text('B'), false, 'leader');
+    await f.queue.committed(f.native[0].clientUserMessageId, combined('A', 'B'));
+    f.consumed.mockClear();
+    const restored = new SharedCodexQueue(f.client, 'thread', join(f.directory, 'ledger.json'), f.consumed, f.uncertain);
+    await restored.load();
+    await restored.enqueue('ping-peer-B', text('B'), false, 'leader');
+    expect(f.consumed.mock.calls).toEqual([[['ping-peer-A', 'ping-peer-B']]]);
+});
+
+it.each([true, false])('retains steering proof when item/started precedes the RPC and on reconnect (batch: %s)', async batched => {
+    const f = await fixture();
+    const id = 'ping-peer-fix';
+    const key = batched ? 'same-mode' : undefined;
+    await f.queue.enqueue(id, text('fix'), false, key);
+    f.overrides.set('turn/steer', async () => {
+        await f.queue.committed(id, text('fix'));
+        return { turnId: 't' };
+    });
+    expect(await f.queue.steer(id, 't')).toEqual({ steered: true });
+    expect(f.consumed.mock.calls[0]).toEqual([[id], true]);
+    const restored = new SharedCodexQueue(f.client, 'thread', join(f.directory, 'ledger.json'), f.consumed, f.uncertain);
+    await restored.load();
+    await restored.enqueue(id, text('fix'), false, key);
+    expect(f.consumed.mock.calls.at(-1)).toEqual([[id], true]);
+});
+
 it('returns [] and flags the pending members for unproven batch content without a synthetic row', async () => {
     const { queue, consumed, uncertain, native } = await fixture();
     await queue.enqueue('original-A', text('MARKER-A'), false, 'same-mode');

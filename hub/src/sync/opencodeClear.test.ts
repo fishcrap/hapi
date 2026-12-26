@@ -1,10 +1,12 @@
 import { describe, expect, it, mock } from 'bun:test'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { RpcRegistry } from '../socket/rpcRegistry'
 import { Store } from '../store'
 import { SyncEngine, type SyncEvent } from './syncEngine'
 
-function createEngine(onCliEmit?: (payload: unknown) => void) {
-    const store = new Store(':memory:')
+function createEngine(onCliEmit?: (payload: unknown) => void, store = new Store(':memory:')) {
     const engine = new SyncEngine(store, {
         of: () => ({ to: () => ({ emit: (_event: string, payload: unknown) => onCliEmit?.(payload) }) })
     } as never, new RpcRegistry(), { broadcast() {} } as never)
@@ -42,7 +44,293 @@ function setSpawn(engine: SyncEngine, spawnSession: ReturnType<typeof mock>) {
     ;(engine as unknown as { rpcGateway: { spawnSession: typeof spawnSession } }).rpcGateway.spawnSession = spawnSession
 }
 
+function liveSource(engine: SyncEngine) {
+    const source = engine.getOrCreateSession('active-source', {
+        path: '/tmp/project', host: 'host', machineId: 'machine-1', flavor: 'opencode', startedBy: 'runner',
+        name: 'Worker', opencodeSessionId: 'native-id'
+    }, null, 'default')
+    engine.handleSessionAlive({ sid: source.id, time: Date.now() })
+    return source.id
+}
+
+function reserve(engine: SyncEngine, id: string) {
+    const result = engine.reserveOpenCodeClearSession(id, 'default')
+    if (result.type !== 'success') throw new Error(result.message)
+    return result.sessionId
+}
+
+function patchMetadata(engine: SyncEngine, store: Store, id: string, fields: Record<string, unknown>) {
+    const row = engine.getSession(id)!
+    const result = store.sessions.updateSessionMetadata(id, { ...row.metadata, ...fields }, row.metadataVersion, 'default')
+    expect(result.result).toBe('success')
+    ;(engine as unknown as { sessionCache: { refreshSession(id: string): unknown } }).sessionCache.refreshSession(id)
+}
+
+async function finishClear(engine: SyncEngine, store: Store, source: string, replacement: string) {
+    expect(engine.confirmOpenCodeClearCleanup(source, 'default', replacement).type).toBe('success')
+    engine.handleSessionEnd({ sid: source, time: Date.now(), reason: 'cleared' })
+    patchMetadata(engine, store, source, { lifecycleState: 'archived', archiveReason: 'Cleared by /clear' })
+    setSpawn(engine, mock(async () => ({ type: 'success' as const, sessionId: replacement })))
+    await expect(engine.clearOpenCodeSession(source, 'default')).resolves.toEqual({ type: 'success', sessionId: replacement })
+    engine.handleSessionAlive({ sid: replacement, time: Date.now() })
+}
+
 describe('SyncEngine.clearOpenCodeSession', () => {
+    it.each(['complete', 'abort'])('cancels a reserved task through the original id before clear %s', async action => {
+        const { engine, store } = createEngine()
+        try {
+            const source = liveSource(engine)
+            const target = reserve(engine, source)
+            const localId = 'ping-peer-cancel'
+            await engine.sendMessage(source, { localId, text: 'do not replay' })
+            const row = store.messages.getMessageByLocalId(target, localId)!
+            const key = action === 'complete' ? row.id : localId
+            expect(await engine.cancelQueuedMessage(source, key)).toEqual({ status: 'cancelled', localId })
+            if (action === 'complete') await finishClear(engine, store, source, target)
+            else expect(engine.abortOpenCodeClearSession(source, 'default', target).type).toBe('success')
+            for (const id of [source, target]) {
+                expect(store.messages.lookupQueuedMessage(id, localId).status).toBe('absent')
+            }
+        } finally { engine.stop(); store.close() }
+    })
+
+    it('preserves the first peer task when a different sender reuses its id across clear', async () => {
+        const { engine, store } = createEngine()
+        try {
+            const source = liveSource(engine)
+            for (const id of ['first', 'other']) {
+                store.sessions.getOrCreateSession(id, { path: '/tmp' }, null, 'default', undefined, undefined, undefined, id)
+            }
+            const localId = 'ping-peer-reused'
+            const send = (peerCallerSessionId: string) => engine.sendMessage(source, {
+                localId, text: 'same question', peerCallerSessionId
+            })
+            await send('first')
+            const target = reserve(engine, source)
+            await send('first')
+            await expect(send('other')).rejects.toThrow('different peer task')
+            expect(store.messages.countMessages(target)).toBe(0)
+            await finishClear(engine, store, source, target)
+            expect(store.messages.getAllMessages(target)).toMatchObject([
+                { localId, content: { meta: { peerCallerSessionId: 'first' } } }
+            ])
+        } finally { engine.stop() }
+    })
+
+    it('refuses an ambiguous legacy collision before moving any queue row or watch', async () => {
+        const { engine, store } = createEngine()
+        try {
+            const source = liveSource(engine)
+            const target = reserve(engine, source)
+            const id = 'ping-peer-same'
+            for (const sid of [source, target]) store.messages.addMessage(sid, {
+                role: 'user', content: { type: 'text', text: 'question' }, meta: { peerCallerSessionId: sid }
+            }, id)
+            const receipt = store.sessionReceipts.insert({
+                childSessionId: source, parentSessionId: source, taskLocalId: id, kind: 'turn_end', now: Date.now()
+            })
+            expect(engine.sessionReceipts.taskSessions(source, id)).toEqual([source, target])
+            expect(() => store.moveOpenCodeQueue(source, target, 'default')).toThrow('different peer task')
+            expect(() => store.messages.mergeSessionMessages(source, target)).toThrow('different peer task')
+            expect(store.sessionReceipts.get(receipt.id)?.childSessionId).toBe(source)
+            expect(store.messages.countMessages(source)).toBe(1)
+            expect(store.messages.countMessages(target)).toBe(1)
+        } finally { engine.stop() }
+    })
+
+    it('holds REST backfill until earlier queued inputs are moved into delivery order', async () => {
+        const { engine, store } = createEngine()
+        try {
+            const source = liveSource(engine)
+            await engine.sendMessage(source, { text: 'first', localId: 'ping-peer-a' })
+            const target = reserve(engine, source)
+            store.messages.addMessage(target, { role: 'agent', content: { type: 'text', text: 'boot' } })
+            await engine.sendMessage(source, { text: 'second', localId: 'ping-peer-b' })
+            const read = () => engine.getDeliverableMessagesAfter(target, { afterSeq: 1, limit: 200, now: Date.now() })
+            expect(read()).toEqual([])
+            await finishClear(engine, store, source, target)
+            expect(read().map(m => m.localId)).toEqual(['ping-peer-a', 'ping-peer-b'])
+        } finally { engine.stop() }
+    })
+
+    it('publishes the new group owner and permits deleting the successor before the archive', async () => {
+        const { engine, store } = createEngine()
+        try {
+            const source = liveSource(engine)
+            const member = engine.getOrCreateSession('member', {
+                host: 'host', path: '/tmp', flavor: 'codex', groupLeaderId: source
+            }, null, 'default')
+            const target = reserve(engine, source)
+            const seen: string[] = []
+            engine.subscribe(event => {
+                if (event.type === 'session-updated' && event.sessionId === member.id) {
+                    seen.push(engine.getSession(member.id)?.metadata?.groupLeaderId ?? '')
+                }
+            })
+            await finishClear(engine, store, source, target)
+            expect(seen).toContain(target)
+            expect(store.sessions.getSession(member.id)?.metadata).toMatchObject({ groupLeaderId: target })
+            engine.handleSessionEnd({ sid: target, time: Date.now(), reason: 'error' })
+            await engine.deleteSession(target)
+            await engine.deleteSession(source)
+            expect(store.sessions.getSession(source)).toBeNull()
+            expect(store.sessionRedirects.resolveForMessages(source, 'default')).toBeNull()
+        } finally { engine.stop() }
+    })
+
+    it('blocks deletion and both terminal resume paths after an unconfirmed replacement writes a native id', async () => {
+        const { engine, store } = createEngine()
+        try {
+            const source = liveSource(engine)
+            const target = reserve(engine, source)
+            engine.getSession(source)!.active = false
+            await expect(engine.deleteSession(source)).rejects.toThrow('OpenCode /clear')
+            await expect(engine.deleteSession(target)).rejects.toThrow('OpenCode /clear')
+            patchMetadata(engine, store, target, { opencodeSessionId: 'native-replacement' })
+            patchMetadata(engine, store, source, {
+                opencodeClearOperation: { state: 'failed', replacementSessionId: target, updatedAt: Date.now() }
+            })
+            for (const id of [source, target]) {
+                expect(engine.resolveLocalResumeTarget(id, 'default')).toMatchObject({ code: 'resume_unavailable' })
+                expect(await engine.prepareLocalResume(id, 'default')).toMatchObject({ code: 'resume_unavailable' })
+            }
+            expect(engine.listLocalResumableSessions('default')).toEqual([])
+            expect(store.isOpenCodeClearDeliveryGated(target)).toBe(true)
+        } finally { engine.stop() }
+    })
+
+    it('publishes only a completed replacement, including when the runner connects before the link', async () => {
+        const { engine, store } = createEngine()
+        try {
+            const source = liveSource(engine)
+            const visible: string[] = []
+            engine.subscribe(event => {
+                if (event.type === 'session-added' || event.type === 'session-updated') visible.push(event.sessionId)
+            })
+            const aborted = reserve(engine, source)
+            expect(engine.abortOpenCodeClearSession(source, 'default', aborted).type).toBe('success')
+            const current = reserve(engine, source)
+            engine.handleSessionAlive({ sid: current, time: Date.now() })
+            expect(visible).not.toContain(aborted)
+            expect(visible).not.toContain(current)
+            await finishClear(engine, store, source, current)
+            expect(visible.filter(id => id === current).length).toBeGreaterThan(0)
+            expect(visible).not.toContain(aborted)
+        } finally { engine.stop() }
+    })
+
+    it('retires legacy aborted rows before a new reservation can overwrite the source record', () => {
+        const dir = mkdtempSync(join(tmpdir(), 'hapi-clear-'))
+        const path = join(dir, 'legacy.sqlite')
+        const legacy = new Store(path)
+        const op = { state: 'aborted', replacementSessionId: 'old', updatedAt: Date.now() }
+        const meta = { path: '/tmp/project', host: 'host', machineId: 'machine-1', flavor: 'opencode', startedBy: 'runner' }
+        legacy.sessions.getOrCreateSession('source', { ...meta, opencodeClearOperation: op }, null, 'default',
+            undefined, undefined, undefined, 'source')
+        legacy.sessions.getOrCreateSession('opencode-clear-replacement:old', meta, null, 'default',
+            undefined, undefined, undefined, 'old')
+        legacy.sessions.getOrCreateSession('opencode-clear-replacement:forgotten', meta, null, 'default',
+            undefined, undefined, undefined, 'forgotten')
+        legacy.close()
+        const { engine, store } = createEngine(undefined, new Store(path))
+        try {
+            engine.handleSessionAlive({ sid: 'source', time: Date.now() })
+            expect(reserve(engine, 'source')).not.toBe('old')
+            expect(store.isOpenCodeClearDeliveryGated('old')).toBe(true)
+            expect(store.isOpenCodeClearDeliveryGated('forgotten')).toBe(true)
+            expect(engine.getSession('old')?.metadata?.opencodeClearAborted).toBe(true)
+        } finally {
+            engine.stop()
+            store.close()
+            rmSync(dir, { recursive: true, force: true })
+        }
+    })
+
+    it('does not treat a queued message or a tag alone as evidence of a completed replacement', async () => {
+        const { engine, store } = createEngine()
+        try {
+            const id = 'unlinked'
+            engine.getOrCreateSession('opencode-clear-replacement:' + id, {
+                path: '/tmp/project', host: 'host', machineId: 'machine-1', flavor: 'opencode', startedBy: 'runner'
+            }, null, 'default', undefined, undefined, undefined, id)
+            await engine.sendMessage(id, { text: 'question', localId: 'queued' })
+            const spawn = mock(async () => ({ type: 'success' as const, sessionId: id }))
+            setSpawn(engine, spawn)
+            expect(store.isCompletedOpenCodeReplacement(id, 'default')).toBe(false)
+            expect(await engine.reopenSession(id, 'default')).toMatchObject({ type: 'error', code: 'resume_unavailable' })
+            expect(spawn).not.toHaveBeenCalled()
+        } finally { engine.stop() }
+    })
+
+    it.each(['queued', 'deleted-source', 'indeterminate', 'invoked', 'transcript'] as const)(
+        'only fresh-starts a completed replacement with replayable input (%s)', async state => {
+            const { engine, store } = createEngine()
+            try {
+                const source = liveSource(engine)
+                const target = reserve(engine, source)
+                const localId = 'hapi-member-waiting:member:request'
+                await engine.sendMessage(source, { text: 'request', localId, sentFrom: 'hapi-system' })
+                await finishClear(engine, store, source, target)
+                engine.handleSessionEnd({ sid: target, time: Date.now(), reason: 'error' })
+                if (state === 'deleted-source') await engine.deleteSession(source)
+                if (state === 'invoked') store.messages.markMessagesInvoked(target, [localId], Date.now())
+                if (state === 'indeterminate') store.messages.markMessagesIndeterminate(target, [localId])
+                if (state === 'transcript') store.messages.addMessage(target, { role: 'agent', content: { type: 'text', text: 'reply' } })
+                engine.getMachineByNamespace('machine-1', 'default')!.active = true
+                const spawn = mock(async () => {
+                    engine.handleSessionAlive({ sid: target, time: Date.now() })
+                    return { type: 'success' as const, sessionId: target }
+                })
+                setSpawn(engine, spawn)
+                const reopened = await engine.reopenSession(target, 'default')
+                if (state === 'queued' || state === 'deleted-source') {
+                    expect(reopened.type).toBe('success')
+                    expect(spawn).toHaveBeenCalledTimes(1)
+                    expect(store.messages.lookupQueuedMessage(target, localId).status).toBe('queued')
+                } else {
+                    expect(reopened).toMatchObject({ type: 'error', code: 'resume_unavailable' })
+                    expect(spawn).not.toHaveBeenCalled()
+                }
+            } finally { engine.stop() }
+        }
+    )
+
+    it.each(['complete', 'abort'] as const)('keeps peer receipts with the queued prompts on clear %s', async action => {
+        const { engine, store } = createEngine()
+        try {
+            const parent = engine.getOrCreateSession('parent', { path: '/tmp/project', host: 'host', flavor: 'codex' }, null, 'default')
+            engine.handleSessionAlive({ sid: parent.id, time: Date.now() })
+            const source = liveSource(engine)
+            const ask = async (taskLocalId: string) => {
+                await engine.sendMessage(source, { text: 'question', localId: taskLocalId, peerCallerSessionId: parent.id })
+                const worker = engine.sessionReceipts.taskSessions(source, taskLocalId)[0]!
+                return engine.sessionReceipts.register(worker, { parentSessionId: parent.id, taskLocalId, kind: 'turn_end' })
+            }
+            const before = await ask('ping-peer-before')
+            const target = reserve(engine, source)
+            const during = await ask('ping-peer-during')
+            expect(before.childSessionId).toBe(source)
+            expect(during.childSessionId).toBe(target)
+            if (action === 'complete') await finishClear(engine, store, source, target)
+            else expect(engine.abortOpenCodeClearSession(source, 'default', target).type).toBe('success')
+            const worker = action === 'complete' ? target : source
+            for (const receipt of [before, during]) {
+                expect(store.sessionReceipts.get(receipt.id)?.childSessionId).toBe(worker)
+                store.recordMessagesConsumed(worker, [receipt.taskLocalId], Date.now(), 'default')
+                store.messages.addMessage(worker, { role: 'agent', content: { type: 'text', text: 'Answer ' + receipt.taskLocalId } })
+                store.messages.addMessage(worker, { role: 'agent', content: { type: 'event', data: { type: 'ready' } } })
+                engine.sessionReceipts.onTurnEndMarker(worker)
+                await Bun.sleep(0)
+                expect(store.sessionReceipts.get(receipt.id)?.state).toBe('delivered')
+            }
+            const replies = store.messages.getAllMessages(parent.id).filter(row => row.localId?.startsWith('hapi-receipt:'))
+            expect(replies).toHaveLength(2)
+            expect(JSON.stringify(replies[0]?.content)).toContain('Answer ping-peer-before')
+            expect(JSON.stringify(replies[1]?.content)).toContain('Answer ping-peer-during')
+        } finally { engine.stop() }
+    })
+
+
     it.each(['resume', 'reopen'] as const)('allows %s after a failed native cleanup aborts clear', async (action) => {
         const { store, engine } = createEngine()
         try {

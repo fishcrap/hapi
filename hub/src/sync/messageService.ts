@@ -21,6 +21,7 @@ import type {
 import type { Server } from 'socket.io'
 import { randomUUID } from 'node:crypto'
 import type { Store, CancelQueuedMessageResult } from '../store'
+import { isMergedCodexEcho } from '../store/messages'
 import { EventPublisher } from './eventPublisher'
 import { JOB_WAKE_MESSAGE_LOCAL_ID_PREFIX } from './sessionJobWake'
 import { isGroupMemberWaitingLocalId } from './groupMemberWaitingNotice'
@@ -87,7 +88,7 @@ function findMessageByToolCallTarget(
 }
 
 function isWebVisibleStoredMessage(message: StoredMessageForDelivery): boolean {
-    return !isRedundantGoalStatusEventContent(message.content)
+    return !isMergedCodexEcho(message) && !isRedundantGoalStatusEventContent(message.content)
 }
 
 function toDecryptedMessage(message: StoredMessageForDelivery): DecryptedMessage {
@@ -247,7 +248,10 @@ export class MessageService {
         localId: string,
     ): CancelQueuedMessageResult {
         const invokedAt = Date.now()
-        this.store.messages.markMessagesInvoked(sessionId, [localId], invokedAt)
+        const session = this.store.sessions.getSession(sessionId)
+        if (!session) return { status: 'busy', localId }
+        const { reordered } = this.store.recordMessagesConsumed(sessionId, [localId], invokedAt, session.namespace, { provisional: true })
+        if (reordered) this.publisher.emit({ type: 'messages-invalidated', sessionId, namespace: session.namespace })
         this.publisher.emit({ type: 'messages-consumed', sessionId, localIds: [localId], invokedAt })
         const settled = this.store.messages.lookupQueuedMessage(sessionId, localId)
         return settled.status === 'invoked'
@@ -608,8 +612,14 @@ export class MessageService {
         sessionId: string,
         messageId: string
     ): Promise<CancelQueuedMessageResult> {
-        // Phase 1: look up the row WITHOUT deleting it.
-        // This lets us ask the CLI first and only DELETE if the CLI confirms removal.
+        // During /clear the original id still owns the pre-reservation
+        // queue, while new inputs already belong to the replacement. Never
+        // report a cancellation just because we looked in the wrong queue.
+        const chain = this.store.getMessageTargetChain(sessionId)
+        if (!chain) return { status: 'busy', localId: messageId }
+        const matches = chain.filter(row => this.store.messages.lookupQueuedMessage(row.id, messageId).status !== 'absent')
+        if (matches.length > 1) return { status: 'busy', localId: messageId }
+        sessionId = matches[0]?.id ?? sessionId
         const lookup = this.store.messages.lookupQueuedMessage(sessionId, messageId)
 
         if (lookup.status === 'absent') {
@@ -627,6 +637,14 @@ export class MessageService {
         // Phase 2: row is still queued. Ask the CLI whether it already shifted the item
         // (race window between collectBatch() shift and messages-consumed ack).
         const { localId, resolvedId, scheduledAt } = lookup
+        // Gated rows have never been offered to a runner, even if the
+        // replacement's socket is already present.
+        if (lookup.status === 'queued' && this.store.isOpenCodeClearDeliveryGated(sessionId)) {
+            if (!this.store.messages.deleteQueuedMessageById(sessionId, resolvedId)) return { status: 'busy', localId: localId ?? messageId }
+            if (localId) this.forgetScheduledMatureNotified([localId])
+            this.publisher.emit({ type: 'message-cancelled', sessionId, messageId, localId: localId ?? undefined })
+            return { status: 'cancelled', localId }
+        }
         const shared = (this.store.sessions.getSession(sessionId)?.metadata as Metadata | null)?.capabilities?.concurrentClients === true
         const connected = (this.io.of('/cli').adapter.rooms.get(`session:${sessionId}`)?.size ?? 0) > 0
         if (shared && localId && !connected && (scheduledAt === null || scheduledAt <= Date.now())) {
@@ -648,10 +666,24 @@ export class MessageService {
             return { status: 'cancelled', localId: null }
         }
 
+        // A clear or native merge can move the row during the CLI RPC.
+        // Its old runner's answer cannot cancel a new owner's queue, nor
+        // confirm a different row which happens to reuse the local id.
+        const changedWhileAwaitingAck = (): CancelQueuedMessageResult | undefined => {
+            const row = this.store.messages.getMessageById(sessionId, resolvedId)
+            if (!row || row.localId !== localId) return { status: 'busy', localId }
+            if (row.invokedAt !== null) return { status: 'invoked', message: row }
+            const current = row.deliveryPending ? 'dispatching' : row.deliveryState ?? 'queued'
+            if (current !== lookup.status) return { status: 'busy', localId }
+            return undefined
+        }
+
         // A live dispatch is not cancellable by timeout. Convert it to the
         // durable unknown state and require a second explicit resolution.
         if (isDispatching) {
             const ackResult = await this.requestCliCancelAck(sessionId, localId, messageId, 500)
+            const changedRow = changedWhileAwaitingAck()
+            if (changedRow) return changedRow
             if (ackResult === 'consumed') {
                 return this.recordConsumedAcknowledgement(sessionId, localId)
             }
@@ -678,6 +710,8 @@ export class MessageService {
             const ackResult = cliCount > 0
                 ? await this.requestCliCancelAck(sessionId, localId, messageId, 500)
                 : 'timeout' as const
+            const changedRow = changedWhileAwaitingAck()
+            if (changedRow) return changedRow
             if (ackResult === 'consumed') {
                 return this.recordConsumedAcknowledgement(sessionId, localId)
             }
@@ -764,6 +798,8 @@ export class MessageService {
 
         const ackResult = await this.requestCliCancelAck(sessionId, localId, messageId, 500)
 
+        const changedRow = changedWhileAwaitingAck()
+        if (changedRow) return changedRow
         if (ackResult === 'consumed') {
             return this.recordConsumedAcknowledgement(sessionId, localId)
         }
@@ -975,11 +1011,14 @@ export class MessageService {
             text: string
             localId?: string | null
             peerCallerSessionId?: string
+            memberWaitingFor?: string
+            receiptId?: string
             attachments?: AttachmentMetadata[]
             sentFrom?: 'telegram-bot' | 'webapp' | 'hapi-system'
             scheduledAt?: number | null
             deliveryMode?: MessageDeliveryMode
-        }
+        },
+        validateSessions = this.store.captureMessageSessions(sessionId, payload.peerCallerSessionId)
     ): Promise<{ actualSessionId: string; createdAt: number; inserted: boolean }> {
         const metadata = this.store.sessions.getSession(sessionId)?.metadata
         // An explicit per-session choice wins; otherwise the hub-wide default
@@ -990,7 +1029,7 @@ export class MessageService {
         const mayTranslate = explicit
             ?? (this.inputTranslation?.available === true && this.readTranslateInputDefault !== undefined)
         if (!mayTranslate && !this.translationSendChains.has(sessionId)) {
-            return await this.sendMessageNow(sessionId, payload)
+            return await this.sendMessageNow(sessionId, payload, validateSessions)
         }
 
         const previous = this.translationSendChains.get(sessionId) ?? Promise.resolve()
@@ -1002,6 +1041,7 @@ export class MessageService {
             return await this.sendMessageNow(
                 sessionId,
                 translation?.translated ? { ...payload, text: translation.text } : payload,
+                validateSessions,
                 translation?.translated
                     ? { translatedFrom: translation.original }
                     : translation?.reason !== undefined ? { translationFailed: true } : undefined
@@ -1040,11 +1080,14 @@ export class MessageService {
             text: string
             localId?: string | null
             peerCallerSessionId?: string
+            memberWaitingFor?: string
+            receiptId?: string
             attachments?: AttachmentMetadata[]
             sentFrom?: 'telegram-bot' | 'webapp' | 'hapi-system'
             scheduledAt?: number | null
             deliveryMode?: MessageDeliveryMode
         },
+        validateSessions: () => boolean,
         translation?: { translatedFrom: string } | { translationFailed: true }
     ): Promise<{ actualSessionId: string; createdAt: number; inserted: boolean }> {
         // Defence-in-depth invariant for non-REST callers (Telegram bot, MCP,
@@ -1071,12 +1114,13 @@ export class MessageService {
             content: {
                 type: 'text',
                 text: payload.text,
-                attachments: payload.attachments
+                ...(payload.attachments ? { attachments: payload.attachments } : {})
             },
             meta: {
                 sentFrom,
                 deliveryMode,
                 ...(payload.peerCallerSessionId ? { peerCallerSessionId: payload.peerCallerSessionId } : {}),
+                ...(sentFrom === 'hapi-system' && payload.memberWaitingFor ? { memberWaitingFor: payload.memberWaitingFor } : {}),
                 // `translatedFrom`: what the user typed; `content.text` holds the English
                 // sent to the agent. `translationFailed`: the provider failed, so the
                 // original text was sent as-is.
@@ -1091,7 +1135,9 @@ export class MessageService {
             sessionId,
             content,
             payload.localId ?? randomUUID(),
-            payload.scheduledAt ?? null
+            payload.scheduledAt ?? null,
+            payload.receiptId,
+            validateSessions
         )
         const actualSessionId = inserted.sessionId
         const msg = inserted.message

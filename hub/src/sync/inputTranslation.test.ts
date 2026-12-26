@@ -157,10 +157,28 @@ function setup(
         content: { text: string }
         meta: Record<string, unknown>
     })
-    return { service, session, sentContents, cliEmitted }
+    return { store, service, session, sentContents, cliEmitted }
 }
 
 describe('MessageService input translation', () => {
+    it.each(['default', 'other'])('does not insert delayed prompts into a replacement in namespace %s', async namespace => {
+        let release!: (result: string) => void
+        const translated = new Promise<string>(resolve => { release = resolve })
+        const { store, service, session, sentContents, cliEmitted } = setup({ translate: async () => translated })
+        try {
+            const parent = store.sessions.getOrCreateSession('parent', { path: '/tmp' }, null, 'default')
+            const first = service.sendMessage(session.id, { text: '修复', localId: 'web' })
+            const second = service.sendMessage(session.id, { text: 'task', localId: 'ping-peer-one', peerCallerSessionId: parent.id })
+            const results = Promise.allSettled([first, second])
+            store.retireSession(session.id, 'default')
+            store.sessions.getOrCreateSession('translate', { path: '/tmp' }, null, namespace, undefined, undefined, undefined, session.id)
+            release('fix')
+            expect((await results).map(r => r.status)).toEqual(['rejected', 'rejected'])
+            expect(sentContents()).toEqual([])
+            expect(cliEmitted).toEqual([])
+        } finally { store.close() }
+    })
+
     it('sends the English text to the agent and keeps the original in meta', async () => {
         const { service, session, sentContents, cliEmitted } = setup({ translate: async () => 'Fix the login bug' })
         await service.sendMessage(session.id, { text: '修复登录 bug', localId: 'l1' })

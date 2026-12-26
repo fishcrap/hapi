@@ -6,7 +6,7 @@ import { isDeepStrictEqual } from 'node:util'
 import { z } from 'zod'
 
 import { hasUnreadMessageContent, getLiveReasoningStreamId, getReasoningStreamId, getTextLiveStreamId, getTextStreamId, getToolCallId, unwrapRoleWrappedRecordEnvelope } from '@hapi/protocol/messages'
-import { AGENT_MESSAGE_PAYLOAD_TYPE } from '@hapi/protocol'
+import { AGENT_MESSAGE_PAYLOAD_TYPE, PEER_MESSAGE_LOCAL_ID_PREFIX, isObject } from '@hapi/protocol'
 import { mergeBackgroundWorkRef } from '@hapi/protocol/backgroundWork'
 
 import type { StoredMessage } from './types'
@@ -1631,6 +1631,16 @@ export type CancelQueuedMessageResult =
     | { status: 'invoked'; message: StoredMessage }
     | { status: 'busy'; localId: string }
 
+// Freeze a pending cancellation before a local id can be used again.
+// Delivery is still handled by the normal durable receipt retry path.
+function cancelReceipts(db: Database, sessionId: string, localId: string | null): void {
+    if (!localId) return
+    prepareCached(db, `
+        UPDATE session_receipts SET outcome_json = '{"type":"canceled"}'
+        WHERE child_session_id = ? AND task_local_id = ? AND state = 'pending' AND outcome_json IS NULL
+    `).run(sessionId, localId)
+}
+
 /** Delete a queued (invoked_at IS NULL) message by session + message id.
  *
  * Runs inside a transaction to eliminate the SELECT-then-DELETE race window.
@@ -1673,11 +1683,11 @@ export function cancelQueuedMessage(
         }
 
         const deleted = prepareCached(db, `
-            DELETE FROM messages
-            WHERE session_id = ? AND (id = ? OR local_id = ?) AND invoked_at IS NULL
-        `).run(sessionId, messageId, messageId)
+            DELETE FROM messages WHERE session_id = ? AND id = ? AND invoked_at IS NULL
+        `).run(sessionId, row.id)
 
         if (deleted.changes > 0) {
+            cancelReceipts(db, sessionId, row.local_id)
             removeMessageContentSearchIndex(db, row.id)
             bumpMessageEpoch(db, sessionId)
         }
@@ -1770,16 +1780,17 @@ export function deleteQueuedMessageById(
 ): boolean {
     return db.transaction(() => {
         const row = prepareCached(db, `
-            SELECT id FROM messages
+            SELECT id, local_id FROM messages
             WHERE session_id = ? AND (id = ? OR local_id = ?) AND invoked_at IS NULL
             LIMIT 1
-        `).get(sessionId, messageId, messageId) as { id: string } | undefined
+        `).get(sessionId, messageId, messageId) as { id: string; local_id: string | null } | undefined
+        if (!row) return false
         const deleted = prepareCached(db, `
-            DELETE FROM messages
-            WHERE session_id = ? AND (id = ? OR local_id = ?) AND invoked_at IS NULL
-        `).run(sessionId, messageId, messageId)
+            DELETE FROM messages WHERE session_id = ? AND id = ? AND invoked_at IS NULL
+        `).run(sessionId, row.id)
         if (deleted.changes > 0) {
-            if (row) removeMessageContentSearchIndex(db, row.id)
+            cancelReceipts(db, sessionId, row.local_id)
+            removeMessageContentSearchIndex(db, row.id)
             bumpMessageEpoch(db, sessionId)
             return true
         }
@@ -1989,6 +2000,63 @@ export function moveUninvokedScheduledMessages(
     }
 }
 
+/** Keep a Desktop import's positional id for future imports, but only
+ * display and compare the real peer prompt in the merged transcript. */
+export function isMergedCodexEcho(row: Pick<StoredMessage, 'content' | 'localId'>): boolean {
+    if (!row.localId?.startsWith('codex-desktop:') && !row.localId?.startsWith('codex:')) return false
+    const content = row.content
+    return isObject(content) && content.role === 'user' && isObject(content.meta) && content.meta.isTranscriptEcho === true
+}
+
+export class MessageSessionChangedError extends Error {
+    constructor() {
+        super('The session changed while this message was waiting to send')
+    }
+}
+
+export class PeerTaskConflictError extends Error {
+    constructor() {
+        super('A different peer task already uses this local id')
+    }
+}
+
+export function samePeerInput(left: unknown, right: unknown): boolean {
+    const a = unwrapRoleWrappedRecordEnvelope(left)
+    const b = unwrapRoleWrappedRecordEnvelope(right)
+    if (a?.role !== 'user' || b?.role !== 'user') return false
+    const owner = (meta: unknown) => isObject(meta) ? meta.peerCallerSessionId : undefined
+    return owner(a.meta) === owner(b.meta) && isDeepStrictEqual(a.content, b.content)
+}
+
+export function getMessageByLocalId(db: Database, sessionId: string, localId: string): StoredMessage | null {
+    const row = prepareCached(db, 'SELECT * FROM messages WHERE session_id = ? AND local_id = ?')
+        .get(sessionId, localId) as DbMessageRow | null
+    return row ? toStoredMessage(row) : null
+}
+
+/** Merging solely by local id can bind a pending receipt to another caller's
+ * input. Check the original rows before either table changes ownership. */
+export function assertPeerTasksCompatible(db: Database, from: string, to: string, queuedOnly: boolean): void {
+    const rows = prepareCached(db, `
+        SELECT a.local_id FROM messages a JOIN messages b
+          ON b.session_id = ? AND b.local_id = a.local_id
+        WHERE a.session_id = ? AND a.local_id IS NOT NULL AND (? = 0 OR a.invoked_at IS NULL)
+          AND (a.local_id GLOB ? OR EXISTS (
+            SELECT 1 FROM session_receipts r
+            WHERE r.child_session_id IN (a.session_id, b.session_id) AND r.task_local_id = a.local_id
+          ))
+    `).all(to, from, Number(queuedOnly), PEER_MESSAGE_LOCAL_ID_PREFIX + '*') as { local_id: string }[]
+    for (const { local_id: id } of rows) {
+        const source = getMessageByLocalId(db, from, id)!
+        const target = getMessageByLocalId(db, to, id)!
+        if (!samePeerInput(source.content, target.content)
+            || (source.invokedAt == null) !== (target.invokedAt == null)
+            || source.deliveryState !== target.deliveryState || source.scheduledAt !== target.scheduledAt) {
+            throw new PeerTaskConflictError()
+        }
+    }
+}
+
 /**
  * Move every still-held prompt to a reserved replacement, preserving FIFO.
  * If both sessions already contain the same non-null localId, the replacement
@@ -2051,6 +2119,7 @@ export function mergeSessionMessages(
 
     return db.transaction(() => {
         if (newMaxSeq > 0 && oldMaxSeq > 0) {
+            assertPeerTasksCompatible(db, fromSessionId, toSessionId, false)
             // Only `seq` moves. Nothing the notify ordering depends on is a
             // position any more, precisely because this renumbering makes
             // cross-session positions synthetic rather than real (#1717).

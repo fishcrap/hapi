@@ -10,7 +10,7 @@
  *   for a peer of any agent.
  */
 
-import { isReceiptRejection } from './sessionReceipt'
+import { isReceiptRejection, SessionReceiptError } from './sessionReceipt'
 
 export type PeerReplyVia = 'caller' | 'hub'
 
@@ -125,11 +125,14 @@ export async function settlePeerReply(options: SettlePeerReplyOptions): Promise<
             }
             refusal = error
         }
-        // The hub definitely refused (a hub without the route, a caller not
-        // allowed there, …): fall back to the in-process watch where one can
-        // be kept, and only explain where it cannot.
+        // An older Hub may lack the receipt route altogether. An explicit
+        // ownership or access refusal must also stop the local watcher.
         const reason = refusal instanceof Error ? refusal.message : String(refusal)
-        if (options.onHubRefusal === 'report' || !options.flavorSupported) {
+        const denied = refusal instanceof SessionReceiptError && (
+            refusal.code !== 'rejected' || [401, 403, 409].includes(refusal.httpStatus ?? 0)
+            || ['parent_mismatch', 'ambiguous_task', 'task_not_found', 'parent_not_found'].includes(refusal.hubCode ?? '')
+        )
+        if (denied || options.onHubRefusal === 'report' || !options.flavorSupported) {
             return {
                 mode: 'unavailable',
                 forwarded: false,

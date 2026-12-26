@@ -5,14 +5,14 @@ import { dirname } from 'node:path'
 
 import { MachineStore } from './machineStore'
 import { MessageStore } from './messageStore'
-import { addMessage } from './messages'
-import { resolveMessageTargetChain } from './messageTarget'
+import { addMessage, assertPeerTasksCompatible, MessageSessionChangedError, PeerTaskConflictError, samePeerInput } from './messages'
+import { committedMessageTarget, resolveMessageTargetChain } from './messageTarget'
 import { decodeMessageContent, encodeMessageContent } from './contentCodec'
-import { isObject, peerBatchOwner } from '@hapi/protocol'
+import { isObject, peerBatchOwner, PEER_MESSAGE_LOCAL_ID_PREFIX } from '@hapi/protocol'
 import { isUserInputMessage } from './sessionUserActivity'
-import { clearCachedStatements } from './statementCache'
+import { clearCachedStatements, prepareCached } from './statementCache'
 import { backfillLastUserMessageAt } from './sessionUserActivity'
-import type { StoredMessage } from './types'
+import type { StoredMessage, StoredSession } from './types'
 import { PushStore } from './pushStore'
 import { FcmStore } from './fcmStore'
 import { ScratchlistStore } from './scratchlistStore'
@@ -150,6 +150,14 @@ export class Store {
         // Only in-flight usage scans need to distinguish display-order changes
         // from transcript rewrites. Valid persisted cursors move with append epochs.
         this.db.exec(`
+            CREATE TEMP TABLE deleted_session_generations (
+                id TEXT PRIMARY KEY, generation INTEGER NOT NULL
+            );
+            CREATE TEMP TRIGGER count_deleted_session_generations AFTER DELETE ON main.sessions
+            BEGIN
+                INSERT INTO deleted_session_generations(id, generation) VALUES (OLD.id, 1)
+                ON CONFLICT(id) DO UPDATE SET generation = generation + 1;
+            END;
             CREATE TEMP TABLE usage_append_epochs (
                 session_id TEXT PRIMARY KEY,
                 first_epoch INTEGER NOT NULL,
@@ -184,6 +192,20 @@ export class Store {
         this.usage = new UsageStore(this.db)
         this.turns = new TurnStore(this.db)
         this.workGraph = new WorkGraphStore(this.db)
+        this.sessionReceipts.initializeOwnership()
+        this.initializeOpenCodeClearTargets()
+        // Previous Hubs left late registrations on the archived source.
+        // Repair their destination before a successor can be retired.
+        const oldParents = this.db.prepare(`
+            SELECT DISTINCT r.parent_session_id AS id FROM session_receipts r
+            JOIN sessions s ON s.id = r.parent_session_id
+            WHERE r.state IN ('pending', 'delivering', 'delivered')
+              AND instr(s.metadata, '"supersededBySessionId"') > 0
+        `).all() as { id: string }[]
+        for (const { id } of oldParents) {
+            const target = committedMessageTarget(this.getMessageTargetChain(id) ?? [])
+            if (target && target.id !== id) this.sessionReceipts.transferParent(id, target.id)
+        }
     }
 
     /**
@@ -199,8 +221,8 @@ export class Store {
         localIds: string[],
         invokedAt: number,
         namespace: string,
-        options?: { agentDelivered?: boolean; activityAt?: number; steered?: boolean }
-    ): { updatedAt: number; consumed: number } {
+        options?: { agentDelivered?: boolean; activityAt?: number; steered?: boolean; provisional?: boolean }
+    ): { updatedAt: number; consumed: number; reordered: boolean } {
         const activityAt = options?.activityAt ?? invokedAt
         return this.db.transaction(() => {
             // Which of these rows are actually the operator's prompts? Agent
@@ -208,37 +230,74 @@ export class Store {
             // (OpenCode compaction summaries via `sendAgentMessage`), and
             // counting those as a delivered reply cleared a live blocker.
             const placeholders = localIds.map(() => '?').join(', ')
-            const pending = localIds.length === 0
+            const acknowledged = localIds.length === 0
                 ? []
                 : this.db.prepare(
-                    `SELECT id, local_id, content FROM messages
+                    `SELECT id, seq, local_id, content, invoked_at FROM messages
                      WHERE session_id = ? AND local_id IN (${placeholders})
-                       AND invoked_at IS NULL ORDER BY seq`
-                ).all(sessionId, ...localIds) as Array<{ id: string; local_id: string; content: string | Uint8Array }>
+                     ORDER BY COALESCE(invoked_at, ?), seq`
+                ).all(sessionId, ...localIds, invokedAt) as Array<{
+                    id: string; seq: number; local_id: string; content: string | Uint8Array; invoked_at: number | null
+                }>
             let operatorPrompts = 0
             const prompts = []
             const owners = new Set<string | null>()
-            for (const row of pending) {
+            // A concurrent cancel or a legacy CLI echo can have confirmed one
+            // member already. It still counts when identifying the whole turn.
+            for (const row of acknowledged) {
                 const content = decodeMessageContent(row.content)
-                if (isUserInputMessage(content)) operatorPrompts++
+                if (row.invoked_at === null && isUserInputMessage(content)) operatorPrompts++
                 if (!isObject(content) || content.role !== 'user' || options?.agentDelivered === false) continue
                 const meta = isObject(content.meta) ? content.meta : {}
                 owners.add(peerBatchOwner(row.local_id, typeof meta.peerCallerSessionId === 'string' ? meta.peerCallerSessionId : undefined))
-                prompts.push({ id: row.id, content, meta })
+                prompts.push({ id: row.id, seq: row.seq, content, meta, pending: row.invoked_at === null, at: row.invoked_at })
             }
             // Older runners can acknowledge a mixed batch as one native turn.
             // Its answer cannot be attributed safely to *any* of the callers.
-            // Stamp only newly consumed rows so replay cannot rewrite ownership.
+            // An ACK that only repeats settled rows cannot rewrite history.
+            const hasPending = prompts.some(row => row.pending || row.meta.hapiPendingBatchAck === true)
+            // A prompt can wait in the queue while the previous turn ends.
+            // If its ACK ties the previous reply/ready to the millisecond,
+            // its old queue seq would place it *before* that prior answer.
+            // Allocate fresh positions only on an actual inversion. The id
+            // stays stable and all readers share the same transcript order.
+            let reordered = false
+            const fresh = prompts.filter(row => row.pending)
+            if (fresh.length && !options?.steered) {
+                // A sibling already stamped by cancellation belongs to this
+                // ACK, not to the preceding turn. Keep its position relative
+                // to the other members when allocating a new range.
+                const group = prompts.filter(row => row.pending || (row.at === invokedAt && row.meta.hapiPendingBatchAck === true))
+                const previous = prepareCached(this.db, `
+                    SELECT id FROM messages WHERE session_id = ?
+                      AND COALESCE(invoked_at, created_at) = ? AND invoked_at IS NOT NULL AND seq > ?
+                `).all(sessionId, invokedAt, group[0]!.seq) as { id: string }[]
+                const currentIds = new Set(group.map(row => row.id))
+                if (previous.some(row => !currentIds.has(row.id))) {
+                    let seq = this.messages.getMaxSeq(sessionId)
+                    for (const row of group) {
+                        prepareCached(this.db, 'UPDATE messages SET seq = ? WHERE id = ?').run(++seq, row.id)
+                    }
+                    this.messages.bumpMessageEpoch(sessionId)
+                    reordered = true
+                }
+            }
             const mixed = owners.size > 1
             // Within one known caller's native batch the first prompt opens
             // the turn and the rest continue it. Use transcript sequence, not
             // the runner's ACK order, so all receipts share the final row.
             const peerBatch = !mixed && prompts.length > 1 && !owners.has(null)
-            for (const [index, { id, content, meta }] of prompts.entries()) {
-                const continuation = options?.steered || (peerBatch && index > 0)
-                if (!mixed && !continuation) continue
+            for (const [index, { id, content, meta, pending }] of prompts.entries()) {
+                if (!hasPending) break
+                const provisional = options?.provisional && (pending || meta.hapiPendingBatchAck === true)
+                const continuation = ((pending || meta.hapiPendingBatchAck === true) && options?.steered)
+                    || (peerBatch && index > 0)
+                if (!mixed && !continuation && !provisional && meta.hapiPendingBatchAck !== true) continue
                 const encoded = encodeMessageContent({ ...content, meta: {
                     ...meta,
+                    // A cancel result confirms consumption of just this item.
+                    // The next native ACK still owns the batch attribution.
+                    hapiPendingBatchAck: provisional ? true : undefined,
                     ...(continuation ? { hapiTurnContinuation: true } : {}),
                     ...(mixed ? { hapiMixedPeerBatch: true } : {})
                 } })
@@ -265,9 +324,26 @@ export class Store {
             // local ids, and agent output all deliver nothing (#1717).
             return {
                 updatedAt: session.updatedAt,
-                consumed: operatorPrompts
+                consumed: operatorPrompts,
+                reordered
             }
         })()
+    }
+
+    /** An old shared runner mirrors each peer row *after* its native ACK.
+     * If the mirror arrives first, the ACK was lost. A later per-row echo
+     * cannot prove that the input was delivered separately. Persist this even
+     * across a Hub restart, before an individual confirmation can arrive. */
+    noteUnconfirmedPeerEcho(sessionId: string, message: StoredMessage): void {
+        const { content } = message
+        if (!isObject(content) || content.role !== 'user') return
+        const meta = isObject(content.meta) ? content.meta : {}
+        // Cancel ACKs can already have stamped every member of a batch.
+        // They do not prove that the missing native ACK was a singleton.
+        if (message.invokedAt != null && meta.hapiPendingBatchAck !== true) return
+        const encoded = encodeMessageContent({ ...content, meta: { ...meta, hapiUnconfirmedPeerEcho: true } })
+        prepareCached(this.db, 'UPDATE messages SET content = ? WHERE session_id = ? AND id = ?')
+            .run(encoded, sessionId, message.id)
     }
 
     /** Persist a steer delivery state before/after the native request. */
@@ -323,18 +399,68 @@ export class Store {
         return resolveMessageTargetChain(source, read, this.sessionRedirects)
     }
 
+    /** A translation or a follow-up preference lookup can yield between
+     * authorisation and insert. Remember the precise source and caller until
+     * that write commits. A replacement may even reuse the same tag and ms.
+     * In-flight requests never survive a Hub restart. */
+    captureMessageSessions(sessionId: string, callerId?: string): () => boolean {
+        const read = prepareCached(this.db, `
+            SELECT s.namespace, COALESCE(d.generation, 0) AS generation FROM sessions s
+            LEFT JOIN deleted_session_generations d ON d.id = s.id WHERE s.id = ?
+        `)
+        const snapshot = (id: string) => read.get(id) as { namespace: string; generation: number } | undefined
+        const source = snapshot(sessionId)
+        const caller = callerId ? snapshot(callerId) : undefined
+        if (!source || (callerId && source.namespace !== caller?.namespace)) throw new MessageSessionChangedError()
+        const matches = (id: string, generation: number) => {
+            const live = snapshot(id)
+            return live?.namespace === source.namespace && live.generation === generation
+        }
+        return () => matches(sessionId, source.generation) && (!callerId || (!!caller && matches(callerId, caller.generation)))
+    }
+
     /** Resolve a durable OpenCode clear reservation and insert in one SQLite transaction. */
     addMessageForCurrentSession(
         sessionId: string,
         content: unknown,
         localId?: string,
-        scheduledAt?: number | null
+        scheduledAt?: number | null,
+        receiptId?: string,
+        validateSessions?: () => boolean
     ): { sessionId: string; message: StoredMessage; inserted: boolean } {
         return this.db.transaction(() => {
+            if (validateSessions && !validateSessions()) throw new MessageSessionChangedError()
+            if (receiptId && !this.sessionReceipts.canDeliver(receiptId, sessionId)) {
+                throw new Error('Receipt recipient is no longer available')
+            }
             const chain = this.getMessageTargetChain(sessionId)
             if (chain?.length === 0) throw new Error('Message source session not found')
             if (!chain) throw new Error('OpenCode clear redirect target is unavailable in the source namespace')
             const targetSessionId = chain[chain.length - 1]!.id
+            if (localId?.startsWith(PEER_MESSAGE_LOCAL_ID_PREFIX)) {
+                let callerId: string | undefined
+                if (isObject(content) && isObject(content.meta) && typeof content.meta.peerCallerSessionId === 'string') {
+                    const caller = committedMessageTarget(this.getMessageTargetChain(content.meta.peerCallerSessionId) ?? [])
+                    if (!caller || caller.namespace !== chain[0]!.namespace) throw new MessageSessionChangedError()
+                    callerId = caller.id
+                    content = { ...content, meta: { ...content.meta, hapiCallerInstance: this.sessionReceipts.callerInstance(caller.id) } }
+                }
+                const matches = chain.map(row => this.messages.getMessageByLocalId(row.id, localId)).filter(row => row !== null)
+                const prior = matches[0]
+                if (prior) {
+                    const meta = isObject(prior.content) && isObject(prior.content.meta) ? prior.content.meta : {}
+                    if (matches.length !== 1 || !samePeerInput(prior.content, content)
+                        || (typeof meta.hapiCallerInstance === 'string' && this.sessionReceipts.resolveCaller(meta.hapiCallerInstance) !== callerId)) {
+                        throw new PeerTaskConflictError()
+                    }
+                    return { sessionId: prior.sessionId, message: prior, inserted: false }
+                }
+                // Cancel removes the queue row, not the old watch. A new
+                // task must not inherit that watch or its cached outcome.
+                if (chain.some(row => this.sessionReceipts.recipientsForTask(row.id, localId).length)) {
+                    throw new PeerTaskConflictError()
+                }
+            }
             const alreadyExists = localId
                 ? Boolean(this.db.prepare('SELECT 1 FROM messages WHERE session_id = ? AND local_id = ? LIMIT 1')
                     .get(targetSessionId, localId))
@@ -347,28 +473,155 @@ export class Store {
         })()
     }
 
-    /** Only successfully released replacements may receive traffic or be resumed. */
+    private initializeOpenCodeClearTargets(): void {
+        // Reverse lookups are on the live event path. Index just the source
+        // rows, without parsing every session's metadata on each heartbeat.
+        this.db.exec(`
+            CREATE INDEX IF NOT EXISTS idx_sessions_opencode_clear_target
+            ON sessions(namespace, json_extract(metadata, '$.opencodeClearOperation.replacementSessionId'))
+            WHERE instr(metadata, '"opencodeClearOperation"') > 0 AND json_valid(metadata)
+        `)
+        // The source records only the most recent clear. A previous abort
+        // can have been overwritten. Retire an unbound empty allocation only
+        // if it has no live reservation, completed link or split redirect.
+        const candidates = this.db.prepare(`
+            SELECT id, namespace FROM sessions
+            WHERE tag GLOB 'opencode-clear-replacement:*' AND active = 0
+              AND tag = 'opencode-clear-replacement:' || id
+        `).all() as Array<{ id: string; namespace: string }>
+        for (const { namespace, id } of candidates) {
+            const stub = this.sessions.getSessionByNamespace(id, namespace)
+            if (!stub || !isObject(stub.metadata) || stub.metadata.opencodeSessionId
+                || stub.metadata.opencodeClearAborted || stub.metadata.supersededBySessionId) continue
+            const source = this.db.prepare(`
+                SELECT json_extract(metadata, '$.opencodeClearOperation.state') AS state
+                FROM sessions WHERE namespace = ? AND instr(metadata, '"opencodeClearOperation"') > 0
+                  AND json_valid(metadata) AND json_extract(metadata, '$.opencodeClearOperation.replacementSessionId') = ?
+            `).all(namespace, id) as Array<{ state: string }>
+            if (source.some(row => row.state !== 'aborted')) continue
+            if (!source.length && (this.isCompletedOpenCodeReplacement(id, namespace)
+                || this.messages.countMessages(id) > 0)) continue
+            this.retireOpenCodeReplacement(stub)
+        }
+    }
+
+    private retireOpenCodeReplacement(stub: StoredSession): void {
+        if (stub.tag !== 'opencode-clear-replacement:' + stub.id
+            || !isObject(stub.metadata) || stub.metadata.opencodeClearAborted === true) return
+        const result = this.sessions.updateSessionMetadata(stub.id, {
+            ...stub.metadata, opencodeClearAborted: true
+        }, stub.metadataVersion, stub.namespace, { touchUpdatedAt: false })
+        if (result.result !== 'success') throw new Error('Failed to retire aborted OpenCode replacement')
+    }
+
+    /** Missing evidence of a clear is distinct from a confirmed replacement. */
+    private openCodeClearStatus(sessionId: string): 'unavailable' | 'completed' | null {
+        const rows = prepareCached(this.db, `
+            SELECT CASE WHEN json_valid(target.metadata) THEN json_extract(target.metadata, '$.opencodeClearAborted') END AS retired,
+                source.id AS source_id, json_extract(source.metadata, '$.opencodeClearOperation.state') AS state
+            FROM sessions AS target LEFT JOIN sessions AS source
+              ON source.namespace = target.namespace
+             AND instr(source.metadata, '"opencodeClearOperation"') > 0 AND json_valid(source.metadata)
+             AND json_extract(source.metadata, '$.opencodeClearOperation.replacementSessionId') = ?
+            WHERE target.id = ?
+        `).all(sessionId, sessionId) as Array<{ retired: number | null; source_id: string | null; state: string | null }>
+        if (rows.some(row => row.retired || (row.source_id && row.state !== 'completed'))) return 'unavailable'
+        return rows.some(row => row.state === 'completed') ? 'completed' : null
+    }
+
     isOpenCodeClearDeliveryGated(sessionId: string): boolean {
-        // Check the stub itself too: an aborted operation can already have
-        // been replaced on the source. Avoid decoding unrelated session rows.
-        const rows = this.db.prepare(`
-            SELECT id, metadata FROM sessions
-            WHERE namespace = (SELECT namespace FROM sessions WHERE id = ?)
-              AND metadata IS NOT NULL AND (id = ? OR instr(metadata, '"opencodeClearOperation"') > 0)
-        `).all(sessionId, sessionId) as Array<{ id: string; metadata: string }>
-        return rows.some(row => {
-            try {
-                const metadata = JSON.parse(row.metadata) as {
-                    opencodeClearAborted?: boolean
-                    opencodeClearOperation?: { replacementSessionId?: string; state?: string }
-                }
-                if (row.id === sessionId && metadata.opencodeClearAborted) return true
-                const operation = metadata.opencodeClearOperation
-                return operation?.replacementSessionId === sessionId && operation.state !== 'completed'
-            } catch {
-                return false
+        return this.openCodeClearStatus(sessionId) === 'unavailable'
+    }
+
+    isCompletedOpenCodeReplacement(sessionId: string, namespace: string): boolean {
+        const target = this.sessions.getSessionByNamespace(sessionId, namespace)
+        if (target?.tag !== 'opencode-clear-replacement:' + sessionId) return false
+        const status = this.openCodeClearStatus(sessionId)
+        if (status !== null) return status === 'completed'
+        // Once the source has been deleted or deduplicated, the split
+        // redirect is the durable evidence that its clear actually committed.
+        return !!prepareCached(this.db, `
+            SELECT 1 FROM session_redirects
+            WHERE namespace = ? AND message_target_id = ? AND old_id <> message_target_id
+            LIMIT 1
+        `).get(namespace, sessionId)
+    }
+
+    /** Only the notice key and request identity survive an explicit history
+     * deletion. No prompt text or permission arguments are retained. */
+    private preserveMemberNotices(id: string, namespace: string): void {
+        const rows = prepareCached(this.db, `
+            SELECT local_id, content FROM messages
+            WHERE session_id = ? AND invoked_at IS NOT NULL AND local_id GLOB 'hapi-member-waiting:*'
+        `).all(id) as Array<{ local_id: string; content: string | Uint8Array }>
+        for (const row of rows) {
+            const original = row.local_id.split(':', 3)[1]
+            if (!original) continue
+            const member = this.sessions.getSession(original)
+                ?? this.sessions.getSessionByNamespace(this.sessionRedirects.resolve(original, namespace) ?? '', namespace)
+            if (!member || member.namespace !== namespace || member.id === id) continue
+            const content = decodeMessageContent(row.content)
+            const subject = isObject(content) && isObject(content.meta) && typeof content.meta.memberWaitingFor === 'string'
+                ? content.meta.memberWaitingFor : null
+            prepareCached(this.db, `
+                INSERT OR REPLACE INTO retired_member_notices (member_id, local_id, subject) VALUES (?, ?, ?)
+            `).run(member.id, row.local_id, subject)
+        }
+    }
+
+    /** Retire a row after any history copy. A completed clear moves group
+     * membership and replies, independently of the native transcript. Read
+     * the chain and update all durable references in the same transaction. */
+    retireSession(id: string, namespace: string, options?: { mergedInto: string }): string[] {
+        return this.db.transaction(() => {
+            const mergedInto = options?.mergedInto
+            if (options && (!mergedInto || mergedInto === id || !this.sessions.getSessionByNamespace(mergedInto, namespace))) {
+                throw new Error('Session successor unavailable in this namespace')
             }
-        })
+            const chain = this.getMessageTargetChain(id)
+            if (!chain) {
+                // Deleting the successor first must not immortalize the
+                // archived history. Never redirect through a broken chain.
+                const row = this.sessions.getSessionByNamespace(id, namespace)
+                if (mergedInto || !row || !isObject(row.metadata) || !row.metadata.supersededBySessionId) {
+                    throw new Error('OpenCode /clear successor is unavailable')
+                }
+                this.preserveMemberNotices(id, namespace)
+                this.sessionRedirects.deleteTargeting(id, namespace)
+                if (!this.sessions.deleteSession(id, namespace)) throw new Error('Failed to delete session')
+                return []
+            }
+            if (chain[0]?.namespace !== namespace) throw new Error('Session not found')
+            const owner = committedMessageTarget(chain)!
+            const messageTargetId = owner.id === id ? mergedInto : owner.id
+            const members = messageTargetId ? this.sessions.transferGroupMembership(id, messageTargetId, namespace) : []
+            if (mergedInto) {
+                prepareCached(this.db, 'UPDATE OR IGNORE retired_member_notices SET member_id = ? WHERE member_id = ?')
+                    .run(mergedInto, id)
+                this.sessionRedirects.record(id, mergedInto, namespace, { messageTargetId })
+                this.sessionReceipts.transfer(id, mergedInto, messageTargetId)
+            } else {
+                this.preserveMemberNotices(id, namespace)
+                this.sessionRedirects.deleteTargeting(id, namespace, messageTargetId)
+                if (messageTargetId) this.sessionReceipts.transferParent(id, messageTargetId)
+            }
+            if (!this.sessions.deleteSession(id, namespace)) throw new Error('Failed to delete session')
+            return members
+        })()
+    }
+
+    /** Move the pending inputs and their watches together, including rollback. */
+    moveOpenCodeQueue(fromId: string, toId: string, namespace: string): number {
+        return this.db.transaction(() => {
+            if (fromId === toId) throw new Error('OpenCode clear cannot target its source')
+            if (!this.sessions.getSessionByNamespace(fromId, namespace)
+                || !this.sessions.getSessionByNamespace(toId, namespace)) {
+                throw new Error('OpenCode queue target unavailable in this namespace')
+            }
+            assertPeerTasksCompatible(this.db, fromId, toId, true)
+            this.sessionReceipts.moveQueuedTasks(fromId, toId)
+            return this.messages.moveUninvokedMessages(fromId, toId)
+        })()
     }
 
     abortOpenCodeClearOperation(
@@ -393,14 +646,10 @@ export class Store {
             const result = this.sessions.updateSessionMetadata(sessionId, metadata, expectedVersion, namespace, { touchUpdatedAt: false })
             if (result.result === 'success') {
                 const replacement = this.sessions.getSessionByNamespace(replacementSessionId, namespace)
-                if (replacement && replacement.tag === 'opencode-clear-replacement:' + replacementSessionId
-                    && isObject(replacement.metadata)) {
-                    const retired = this.sessions.updateSessionMetadata(replacementSessionId, {
-                        ...replacement.metadata, opencodeClearAborted: true
-                    }, replacement.metadataVersion, namespace, { touchUpdatedAt: false })
-                    if (retired.result !== 'success') throw new Error('Failed to retire aborted OpenCode replacement')
+                if (replacement) {
+                    this.retireOpenCodeReplacement(replacement)
+                    this.moveOpenCodeQueue(replacementSessionId, sessionId, namespace)
                 }
-                this.messages.moveUninvokedMessages(replacementSessionId, sessionId)
             }
             return result
         })()
@@ -456,7 +705,7 @@ export class Store {
         if (currentVersion === SCHEMA_VERSION) {
             this.assertRequiredTablesPresent()
             this.ensureUsageScanParserVersion()
-            this.ensureUninvokedLocalMessageIndex()
+            this.ensureLocalMessageIndexes()
             return
         }
 
@@ -588,7 +837,7 @@ export class Store {
     private finishSchemaUpgrade(): void {
         this.assertRequiredTablesPresent()
         this.ensureUsageScanParserVersion()
-        this.ensureUninvokedLocalMessageIndex()
+        this.ensureLocalMessageIndexes()
         this.setUserVersion(SCHEMA_VERSION)
     }
 
@@ -1675,7 +1924,19 @@ export class Store {
         }
         this.db.exec(`
             CREATE INDEX IF NOT EXISTS idx_session_redirects_message_target
-                ON session_redirects(namespace, message_target_id) WHERE message_target_id IS NOT NULL
+                ON session_redirects(namespace, message_target_id) WHERE message_target_id IS NOT NULL;
+            CREATE TABLE IF NOT EXISTS peer_caller_instances (
+                id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE
+            ) WITHOUT ROWID;
+            CREATE INDEX IF NOT EXISTS idx_peer_caller_session ON peer_caller_instances(session_id);
+            CREATE TABLE IF NOT EXISTS retired_member_notices (
+                member_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+                local_id TEXT NOT NULL,
+                subject TEXT,
+                PRIMARY KEY (member_id, local_id)
+            ) WITHOUT ROWID;
+            CREATE INDEX IF NOT EXISTS idx_retired_member_notices_local ON retired_member_notices(local_id)
         `)
     }
 
@@ -1692,12 +1953,15 @@ export class Store {
      * Unversioned so databases already at the current schema version pick it
      * up without consuming a schema version that upstream may claim.
      */
-    private ensureUninvokedLocalMessageIndex(): void {
+    private ensureLocalMessageIndexes(): void {
         if (this.getMessageColumnNames().size === 0) return
         this.db.exec(`
             CREATE INDEX IF NOT EXISTS idx_messages_uninvoked_local
                 ON messages(session_id, seq)
-                WHERE invoked_at IS NULL AND local_id IS NOT NULL
+                WHERE invoked_at IS NULL AND local_id IS NOT NULL;
+            CREATE INDEX IF NOT EXISTS idx_messages_system_local
+                ON messages(local_id, session_id)
+                WHERE local_id GLOB 'hapi-*'
         `)
     }
 

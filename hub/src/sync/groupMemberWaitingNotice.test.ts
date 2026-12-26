@@ -83,10 +83,12 @@ function makeHarness(options: {
             wakes.push(id)
             return harness.wakeImpl(id)
         },
-        sendMessage: async (sessionId: string, payload: { text: string; localId: string }) => {
+        sendMessage: async (sessionId: string, payload: { text: string; localId: string; memberWaitingFor: string }) => {
             attempts.count++
             const delivery = store.addMessageForCurrentSession(
-                sessionId, { role: 'user', content: { type: 'text', text: payload.text } }, payload.localId
+                sessionId, {
+                    role: 'user', content: { type: 'text', text: payload.text }, meta: { memberWaitingFor: payload.memberWaitingFor }
+                }, payload.localId
             )
             if (delivery.inserted) sent.push({ sessionId: delivery.sessionId, text: payload.text, localId: payload.localId })
         },
@@ -323,7 +325,13 @@ describe('GroupMemberWaitingNoticeService', () => {
         h.advance(5_000)
         h.service.sweep()
         await flush()
+        const member = h.sessions.get('member-1')!
+        member.active = false
+        h.service.observe(member.id)
+        h.service.sweep()
+        member.active = true
         h.advance(5_000)
+        h.service.observe(member.id)
         h.service.sweep()
         await flush()
         expect(h.sent).toHaveLength(1)
@@ -440,13 +448,16 @@ describe('GroupMemberWaitingNoticeService', () => {
         const h = makeHarness({ delayMs: 0 })
         h.addSession('current')
         h.addSession('history')
+        h.addSession('middle', { metadata: { supersededBySessionId: 'current' } })
         h.addSession('another', { namespace: 'other' })
         h.addSession('member', {
             metadata: { groupLeaderId: 'current' },
-            agentState: { requests: { seen: { tool: 'Read', arguments: {} }, fresh: { tool: 'Edit', arguments: {} } } }
+            agentState: { requests: {
+                seen: { tool: 'Read', arguments: {} }, earlier: { tool: 'Read', arguments: {} }, fresh: { tool: 'Edit', arguments: {} }
+            } }
         })
         h.store.sessionRedirects.record('old', 'history', 'default', { messageTargetId: 'current' })
-        for (const [location, request] of [['history', 'seen'], ['another', 'fresh']]) {
+        for (const [location, request] of [['history', 'seen'], ['middle', 'earlier'], ['another', 'fresh']]) {
             const id = buildGroupMemberWaitingLocalId('member', request)
             h.store.messages.addMessage(location, { role: 'user', content: { type: 'text', text: 'notice' } }, id)
             h.store.messages.markMessagesInvoked(location, [id], h.now())
@@ -479,6 +490,92 @@ describe('GroupMemberWaitingNoticeService', () => {
         h.service.sweep()
         await flush()
         expect(h.sent).toHaveLength(1)
+    })
+
+    it('remembers the consumed notice after deleting the old leader transcript and restarting', async () => {
+        const h = makeHarness({ delayMs: 0 })
+        h.addSession('old')
+        h.addSession('current')
+        const member = h.addSession('member', {
+            metadata: { groupLeaderId: 'old' },
+            agentState: { requests: { q: { tool: 'Read', arguments: {}, createdAt: 1 } } }
+        })
+        h.service.sweep()
+        await flush()
+        h.store.messages.markMessagesInvoked('old', [h.sent[0]!.localId], h.now())
+        h.store.retireSession('old', 'default')
+        h.sessions.delete('old')
+        member.metadata = { groupLeaderId: 'current' }
+        h.restart()
+        h.service.sweep()
+        await flush()
+        expect(h.sent).toHaveLength(1)
+        expect(h.store.messages.hasConsumedSystemMessage('other', h.sent[0]!.localId)).toBe(false)
+    })
+
+    it.each([false, true])('notifies once per request when the same member reuses an id (restart: %s)', async restart => {
+        const h = makeHarness({ delayMs: 0 })
+        h.addSession('leader')
+        const state = (createdAt: number) => ({ requests: { q: { tool: 'Read', arguments: {}, createdAt } } })
+        const member = h.addSession('member', { metadata: { groupLeaderId: 'leader' }, agentState: state(1) })
+        for (const createdAt of [1, 2, 3]) {
+            member.agentState = state(createdAt)
+            h.service.sweep()
+            await flush()
+            expect(h.sent).toHaveLength(createdAt)
+            h.store.messages.markMessagesInvoked('leader', [h.sent.at(-1)!.localId], h.now())
+            if (restart) h.restart()
+            h.service.sweep()
+            await flush()
+            expect(h.sent).toHaveLength(createdAt)
+        }
+        expect(new Set(h.sent.map(item => item.localId)).size).toBe(3)
+    })
+
+    it('recognizes a new instance of the same tool after member rotation', async () => {
+        const h = makeHarness({ delayMs: 0 })
+        h.addSession('leader')
+        const add = (id: string, createdAt: number) => h.addSession(id, {
+            metadata: { groupLeaderId: 'leader' },
+            agentState: { requests: { q: { tool: 'Read', arguments: { path: id }, createdAt } } }
+        })
+        add('old', 1)
+        h.service.sweep()
+        await flush()
+        h.store.messages.markMessagesInvoked('leader', [h.sent[0]!.localId], h.now())
+        h.sessions.delete('old')
+        h.store.sessions.deleteSession('old', 'default')
+        add('new', 2)
+        h.store.sessionRedirects.record('old', 'new', 'default')
+        h.restart()
+        h.service.sweep()
+        await flush()
+        expect(h.sent.map(m => m.localId)).toEqual(['old', 'new'].map(id => buildGroupMemberWaitingLocalId(id, 'q')))
+    })
+
+    it.each([true, false])('notifies a new member when a different tool reuses a request id (consumed: %s)', async consumed => {
+        const h = makeHarness({ delayMs: 0 })
+        h.addSession('leader')
+        const add = (id: string, tool: string) => h.addSession(id, {
+            metadata: { groupLeaderId: 'leader' }, agentState: { requests: { q: { tool, arguments: {} } } }
+        })
+        add('old', 'Read')
+        h.service.sweep()
+        await flush()
+        if (consumed) h.store.messages.markMessagesInvoked('leader', [h.sent[0]!.localId], h.now())
+        h.sessions.delete('old')
+        h.store.sessions.deleteSession('old', 'default')
+        add('current', 'Write')
+        h.store.sessionRedirects.record('old', 'current', 'default')
+        if (consumed) h.restart()
+        h.service.sweep()
+        await flush()
+        expect(h.sent.map(msg => msg.localId)).toEqual(['old', 'current'].map(id => buildGroupMemberWaitingLocalId(id, 'q')))
+        expect(h.sent[1]?.text).toContain('permission for Write')
+        h.restart()
+        h.service.sweep()
+        await flush()
+        expect(h.attempts).toBe(2)
     })
 
     it('retries a queued notice after disconnect without inserting another copy, even after restart', async () => {

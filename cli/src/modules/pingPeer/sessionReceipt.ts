@@ -29,7 +29,7 @@ export class SessionReceiptError extends Error {
     /** Present when the failure came from an HTTP response. */
     readonly httpStatus?: number
 
-    constructor(code: SessionReceiptErrorCode, message: string, httpStatus?: number) {
+    constructor(code: SessionReceiptErrorCode, message: string, httpStatus?: number, readonly hubCode?: string) {
         super(message)
         this.name = 'SessionReceiptError'
         this.code = code
@@ -115,7 +115,9 @@ export async function registerSessionReceipt(childSessionId: string, options: Re
     }
     if (status < 200 || status >= 300) {
         const code = status >= 400 && status < 500 ? 'rejected' : 'failed'
-        throw new SessionReceiptError(code, `register reply receipt failed: ${hubErrorMessage(status, data)}`, status)
+        const detail = z.object({ code: z.string() }).safeParse(data)
+        throw new SessionReceiptError(code, `register reply receipt failed: ${hubErrorMessage(status, data)}`, status,
+            detail.success ? detail.data.code : undefined)
     }
     const parsed = ReceiptResponseSchema.safeParse(data)
     if (!parsed.success) {

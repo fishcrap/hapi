@@ -190,7 +190,7 @@ export type LocalResumeTargetByAgentResult =
 
 export type LocalResumePrepareResult =
     | { type: 'success'; revived: boolean }
-    | { type: 'error'; message: string; code: 'session_not_found' | 'access_denied' | 'session_active' }
+    | { type: 'error'; message: string; code: 'session_not_found' | 'access_denied' | 'session_active' | 'resume_unavailable' }
 
 export type LocalHandoffResult =
     | { type: 'success' }
@@ -494,7 +494,14 @@ export class SyncEngine {
         rpcRegistry: RpcRegistry,
         sseManager: SSEManager,
     ) {
-        this.eventPublisher = new EventPublisher(sseManager, (event) => this.resolveNamespace(event))
+        this.eventPublisher = new EventPublisher(
+            sseManager,
+            event => this.resolveNamespace(event),
+            // REST excludes preallocated and abandoned replacements. A full
+            // session patch can insert the row into the web list just like an add.
+            id => this.sessionCache.getSession(id)?.metadata?.flavor !== 'opencode'
+                || !this.store.isOpenCodeClearDeliveryGated(id)
+        )
         this.sessionCache = new SessionCache(store, this.eventPublisher, {
             // mergeSessionData is the single choke point that deletes rows for
             // merges — resume-id rotation here and sessionCache's internal
@@ -597,7 +604,7 @@ export class SyncEngine {
                     : null
             },
             wake: (sessionId) => this.wakeForReceipt(sessionId),
-            sendMessage: (sessionId, payload) => this.sendMessage(sessionId, { ...payload, sentFrom: 'hapi-system' }),
+            sendMessage: (sessionId, payload, receiptId) => this.sendMessage(sessionId, { ...payload, receiptId, sentFrom: 'hapi-system' }),
             log: (message, detail) => console.warn(message, detail)
         })
         return this.receiptService
@@ -655,11 +662,6 @@ export class SyncEngine {
             timeoutMs: 30_000,
             pollMs: 250
         })
-    }
-
-    /** Whether a message with this localId is in the session's transcript, queued or already taken. */
-    sessionHasMessage(sessionId: string, localId: string): boolean {
-        return this.store.messages.lookupQueuedMessage(sessionId, localId).status !== 'absent'
     }
 
     private snapshotWatchedState(session: Session | undefined): WatchedState {
@@ -1879,10 +1881,11 @@ export class SyncEngine {
 
     getDeliverableMessagesAfter(sessionId: string, options: { afterSeq: number; limit: number; now: number }): DecryptedMessage[] {
         if (this.openCodeRewindPending(sessionId)) return []
+        if (this.store.isOpenCodeClearDeliveryGated(sessionId)) return []
         return this.messageService.getDeliverableMessagesAfter(sessionId, options)
     }
 
-    handleRealtimeEvent(event: SyncEvent): void {
+    handleRealtimeEvent(event: SyncEvent, options?: { historical?: boolean }): void {
         if (event.type === 'session-updated' && event.sessionId) {
             // Closes the second half of #884: when a CLI handler emits a
             // structured patch (todos / teamState / metadata / agentState),
@@ -1989,7 +1992,9 @@ export class SyncEngine {
                 void this.automaticTitleSuggestionService.onTurnCompleted(event.sessionId)
                 // The `ready` row and the reply before it are already in the transcript when
                 // this event is handled (the socket handler writes before it emits).
-                this.receiptService?.onTurnEndMarker(event.sessionId as string)
+                // A copied ready row only describes its old position. It
+                // cannot finish a later task on the surviving worker.
+                if (!options?.historical) this.receiptService?.onTurnEndMarker(event.sessionId as string)
             } else if (this.titleTurnCompletedIds.has(event.sessionId) && !this.getSession(event.sessionId)?.thinking) {
                 void this.automaticTitleSuggestionService.onTurnCompleted(event.sessionId)
             }
@@ -3279,6 +3284,8 @@ export class SyncEngine {
             text: string
             localId?: string | null
             peerCallerSessionId?: string
+            memberWaitingFor?: string
+            receiptId?: string
             attachments?: Array<{
                 id: string
                 filename: string
@@ -3298,11 +3305,12 @@ export class SyncEngine {
         if (!this.sessionCache.getSession(sessionId)?.thinking) {
             this.automaticTitleSuggestionService.onTurnStarted(sessionId)
         }
+        const validateSessions = this.store.captureMessageSessions(sessionId, payload.peerCallerSessionId)
         const steer = await this.followUpSteers(sessionId, payload)
         const { actualSessionId, createdAt: activeTurnStartedAt, inserted } = await this.messageService.sendMessage(sessionId, {
             ...payload,
             deliveryMode: steer || payload.deliveryMode === 'default' ? 'queue' : payload.deliveryMode
-        })
+        }, validateSessions)
         // A replayed localId reuses its row, which an earlier steer may already have delivered.
         if (steer && inserted) this.steerFollowUp(actualSessionId, payload.localId!)
         const current = this.store.sessions.getSession(actualSessionId)
@@ -5637,6 +5645,7 @@ export class SyncEngine {
 
     /** Throws if a pending operation makes `deleteSession` refuse this session. */
     assertSessionDeletable(sessionId: string): void {
+        this.sessionCache.assertClearDeletable(sessionId)
         if (this.openCodeRewindPending(sessionId)) throw new Error('OpenCode rewind requires reconciliation')
         if (this.sessionCache.getSession(sessionId)?.metadata?.codexResumePending) throw new Error('Codex resume startup is unconfirmed; archive to confirm termination before deleting')
         if (this.historyActionsInFlight.has(sessionId) || this.archivedForkPending(sessionId)) {
@@ -5644,13 +5653,22 @@ export class SyncEngine {
         }
     }
 
-    async deleteSession(sessionId: string): Promise<void> {
+    async deleteSession(sessionId: string, options?: { mergedInto: string; copyHistory: () => void }): Promise<void> {
+        if (options) {
+            // Desktop discovery can include cold, store-only sessions.
+            for (const id of [sessionId, options.mergedInto]) {
+                if (!this.sessionCache.getSession(id)) this.sessionCache.refreshSession(id)
+            }
+        }
         this.assertSessionDeletable(sessionId)
-        await this.sessionCache.deleteSession(sessionId)
+        await this.sessionCache.deleteSession(sessionId, options)
         this.titleTurnCompletedIds.delete(sessionId)
         this.automaticTitleSuggestionService.forgetSession(sessionId)
-        this.releaseSessionEnumerations(sessionId)
-        this.receiptService?.forgetSession(sessionId)
+        // Merges already moved the receipt watches via onSessionMergedAway.
+        if (!options) {
+            this.releaseSessionEnumerations(sessionId)
+            this.receiptService?.forgetSession(sessionId)
+        }
     }
 
     async applySessionConfig(
@@ -5927,6 +5945,7 @@ export class SyncEngine {
             if (replacementSessionId !== operation.replacementSessionId) {
                 return { type: 'error', message: 'Clear reservation not found', code: 'clear_unavailable' }
             }
+            this.receiptService?.followMovedTasks(operation.replacementSessionId, sessionId)
             this.sessionCache.refreshSession(operation.replacementSessionId)
             return { type: 'success', sessionId }
         }
@@ -5937,6 +5956,7 @@ export class SyncEngine {
             const current = latest.metadata.opencodeClearOperation
             if (!current) break
             if (current.replacementSessionId === required.replacementSessionId && current.state === 'aborted') {
+                this.receiptService?.followMovedTasks(current.replacementSessionId, sessionId)
                 this.sessionCache.refreshSession(current.replacementSessionId)
                 return { type: 'success', sessionId }
             }
@@ -5948,6 +5968,7 @@ export class SyncEngine {
                 opencodeClearOperation: { ...current, state: 'aborted', updatedAt: Date.now(), error: undefined }
             }, latest.metadataVersion, namespace, required)
             if (result.result === 'success') {
+                this.receiptService?.followMovedTasks(current.replacementSessionId, sessionId)
                 this.sessionCache.refreshSession(sessionId)
                 this.sessionCache.refreshSession(current.replacementSessionId)
                 return { type: 'success', sessionId }
@@ -6135,7 +6156,8 @@ export class SyncEngine {
             }
         }
         try {
-            const moved = this.store.messages.moveUninvokedMessages(sessionId, replacementSessionId)
+            const moved = this.store.moveOpenCodeQueue(sessionId, replacementSessionId, namespace)
+            this.receiptService?.followMovedTasks(sessionId, replacementSessionId)
             if (moved > 0) {
                 this.eventPublisher.emit({ type: 'messages-invalidated', sessionId })
                 this.eventPublisher.emit({ type: 'messages-invalidated', sessionId: replacementSessionId })
@@ -6157,6 +6179,10 @@ export class SyncEngine {
                 message,
                 code: 'replacement_link_failed'
             }
+        }
+        const replacement = this.sessionCache.getSession(replacementSessionId)
+        if (replacement) {
+            this.eventPublisher.emit({ type: 'session-added', sessionId: replacementSessionId, data: replacement })
         }
         this.messageService.releaseDeliverableQueuedMessages(replacementSessionId)
         return { type: 'success', sessionId: replacementSessionId }
@@ -6253,24 +6279,38 @@ export class SyncEngine {
             if (latest.metadata.supersededBySessionId) {
                 return latest.metadata.supersededBySessionId === replacementSessionId
             }
-            const result = this.store.sessions.updateSessionMetadata(
-                sessionId,
-                {
-                    ...latest.metadata,
-                    supersededBySessionId: replacementSessionId,
-                    opencodeClearOperation: {
-                        ...operation,
-                        state: 'completed',
-                        updatedAt: Date.now(),
-                        error: undefined
+            let members: string[] = []
+            let result
+            try {
+                result = this.store.runInTransaction(() => {
+                    const result = this.store.sessions.updateSessionMetadata(
+                        sessionId,
+                        {
+                            ...latest.metadata,
+                            supersededBySessionId: replacementSessionId,
+                            opencodeClearOperation: {
+                                ...operation,
+                                state: 'completed',
+                                updatedAt: Date.now(),
+                                error: undefined
+                            }
+                        },
+                        latest.metadataVersion,
+                        namespace,
+                        { touchUpdatedAt: false }
+                    )
+                    if (result.result === 'success') {
+                        members = this.store.sessions.transferGroupMembership(sessionId, replacementSessionId, namespace)
+                        this.store.sessionReceipts.transferParent(sessionId, replacementSessionId)
                     }
-                },
-                latest.metadataVersion,
-                namespace,
-                { touchUpdatedAt: false }
-            )
+                    return result
+                })
+            } catch {
+                return false
+            }
             if (result.result === 'success') {
                 this.sessionCache.refreshSession(sessionId)
+                for (const id of members) this.sessionCache.refreshSession(id)
                 return true
             }
             if (result.result !== 'version-mismatch') return false
@@ -6311,6 +6351,9 @@ export class SyncEngine {
             }
         }
 
+        if (this.isLocalResumeBlockedByClear(access.session)) {
+            return { type: 'error', message: 'This OpenCode session is unavailable after /clear', code: 'resume_unavailable' }
+        }
         if (this.archivedForkPending(access.sessionId, namespace)) {
             return { type: 'error', message: 'Archived fork is pending; retry that fork before resuming', code: 'resume_unavailable' }
         }
@@ -6401,6 +6444,9 @@ export class SyncEngine {
             return access.reason === 'access-denied'
                 ? { type: 'error', message: 'Session access denied', code: 'access_denied' }
                 : { type: 'error', message: 'Session not found', code: 'session_not_found' }
+        }
+        if (this.isLocalResumeBlockedByClear(access.session)) {
+            return { type: 'error', message: 'This OpenCode session is unavailable after /clear', code: 'resume_unavailable' }
         }
         if (access.session.active) {
             return { type: 'error', message: 'Session is active; hand it off before reopening locally', code: 'session_active' }
@@ -6718,7 +6764,21 @@ export class SyncEngine {
         if (this.resolveAgentResumeId(session, namespace)) {
             return false
         }
-        return this.store.messages.getFirstMessages(sessionId, 1).length === 0
+        const isReplacement = metadata.flavor === 'opencode'
+            && this.store.sessions.getSessionByNamespace(sessionId, namespace)?.tag === 'opencode-clear-replacement:' + sessionId
+        if (isReplacement && !this.store.isCompletedOpenCodeReplacement(sessionId, namespace)) return false
+        if (this.store.messages.getFirstMessages(sessionId, 1).length === 0) return true
+        // A replacement can exit after the spawn ACK, before receiving a
+        // native id. Queued prompts alone are not evidence of a prior turn.
+        if (!isReplacement) return false
+        const queued = this.store.messages.getUninvokedLocalMessages(sessionId, { deliverableOnly: true })
+        return queued.length === this.store.messages.countMessages(sessionId)
+            && queued.every(row => row.localId && isUserInputMessage(row.content))
+    }
+
+    private isLocalResumeBlockedByClear(session: Session): boolean {
+        return this.isOpenCodeClearSource(session)
+            || (session.metadata?.flavor === 'opencode' && this.store.isOpenCodeClearDeliveryGated(session.id))
     }
 
     private isOpenCodeClearSource(session: Session): boolean {

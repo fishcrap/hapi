@@ -33,11 +33,73 @@ import {
     replaceSessionNotifyAfterTruncate
 } from './sessions'
 
+const GROUP_METADATA_RETRY_ATTEMPTS = 5
+
 export class SessionStore {
     private readonly db: Database
 
     constructor(db: Database) {
         this.db = db
+    }
+
+    /**
+     * Session groups name their leader by row id. When a merge replaces a row
+     * (resume, dedup), the group follows the surviving row: a replaced member
+     * stays in its group, and a replaced leader keeps its members.
+     */
+    transferGroupMembership(oldSessionId: string, newSessionId: string, namespace: string): string[] {
+        const refreshedSessionIds: string[] = []
+        const leaderOf = (metadata: unknown): string | undefined => {
+            const leader = (metadata as { groupLeaderId?: unknown } | null)?.groupLeaderId
+            return typeof leader === 'string' && leader ? leader : undefined
+        }
+        const stored = (sessionId: string) => this.getSessionByNamespace(sessionId, namespace)
+        const oldLeader = leaderOf(stored(oldSessionId)?.metadata)
+        let newLeader = leaderOf(stored(newSessionId)?.metadata)
+        if (newLeader === oldSessionId) {
+            // A member takes over from its leader and leads the group itself.
+            this.setGroupLeader(newSessionId, null, namespace)
+            refreshedSessionIds.push(newSessionId)
+            newLeader = undefined
+        } else if (!newLeader && oldLeader && oldLeader !== newSessionId) {
+            this.setGroupLeader(newSessionId, oldLeader, namespace)
+            refreshedSessionIds.push(newSessionId)
+            newLeader = oldLeader
+        }
+        // Either merge direction can turn a leader into a member. Both
+        // sets of children must become siblings in the final group.
+        const destination = newLeader ?? newSessionId
+        const group = newLeader ? stored(newLeader) : null
+        for (const session of this.getSessionsByNamespace(namespace)) {
+            if (session.id === oldSessionId || session.id === newSessionId) continue
+            const leader = leaderOf(session.metadata)
+            if (leader !== oldSessionId && !(newLeader && leader === newSessionId)) continue
+            if (newLeader && (session.id === destination || !group || leaderOf(group.metadata))) {
+                throw new Error('Cannot transfer members to an unavailable or nested leader')
+            }
+            this.setGroupLeader(session.id, destination, namespace)
+            refreshedSessionIds.push(session.id)
+        }
+        return refreshedSessionIds
+    }
+
+    private setGroupLeader(sessionId: string, groupLeaderId: string | null, namespace: string): void {
+        for (let attempt = 0; attempt < GROUP_METADATA_RETRY_ATTEMPTS; attempt += 1) {
+            const stored = this.getSessionByNamespace(sessionId, namespace)
+            const metadata = stored?.metadata
+            if (!stored || typeof metadata !== 'object' || metadata === null || Array.isArray(metadata)) break
+            const result = this.updateSessionMetadata(
+                sessionId,
+                // `null` is the store's explicit-clear sentinel for carried fields.
+                { ...metadata, groupLeaderId },
+                stored.metadataVersion,
+                namespace,
+                { touchUpdatedAt: false, preservePreallocation: true }
+            )
+            if (result.result === 'success') return
+            if (result.result !== 'version-mismatch') break
+        }
+        throw new Error('Failed to preserve group membership')
     }
 
     updateReadState(id: string, namespace: string, request: SessionReadStateRequest) {

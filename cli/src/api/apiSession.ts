@@ -52,7 +52,7 @@ const AGENT_TERMINAL_LOCAL_BUFFER_BYTES = 256 * 1024
 const CODEX_HISTORY_ACK_TIMEOUT_MS = 12_000
 
 export type CodexHistoryRow = { localId: string } & (
-    { role: 'user'; text: string } | { role: 'agent'; body: unknown }
+    { role: 'user'; text: string } | { role: 'agent'; body: unknown; inputLocalId?: string }
 )
 
 function* codexHistoryBatches<T>(items: Iterable<T>, maxItems: number, maxBytes: number): Generator<T[]> {
@@ -775,7 +775,7 @@ if (isReconnect) {
                     },
                     meta: { sentFrom: 'cli' }
                 }
-                return { localId, message }
+                return { localId, message, ...(row.role === 'agent' && row.inputLocalId ? { inputLocalId: row.inputLocalId } : {}) }
             })
             // A single large native item keeps its identity in a batch of its
             // own. Ordinary history stays below the tested upload window.
@@ -1286,7 +1286,12 @@ if (isReconnect) {
         }
     }
 
-    sendUserMessage(text: string, meta?: MessageMeta, localId?: string): void {
+    sendUserMessage(
+        text: string,
+        meta?: MessageMeta,
+        localId?: string,
+        accepted?: { localIds: string[]; steered?: boolean }
+    ): void {
         if (!text) {
             return
         }
@@ -1304,12 +1309,15 @@ if (isReconnect) {
         }
 
         this.emitOrQueue(() => {
+            // A Codex peer echo may be the first packet to reach a restarted
+            // hub. Replay one full confirmation before any single-row mirrors.
+            if (accepted?.localIds.length) this.socket.emit('messages-consumed', { sid: this.sessionId, ...accepted })
             this.socket.emit('message', {
                 sid: this.sessionId,
                 message: content,
                 localId
             })
-            if (localId) this.socket.emit('messages-consumed', { sid: this.sessionId, localIds: [localId] })
+            if (localId && !accepted) this.socket.emit('messages-consumed', { sid: this.sessionId, localIds: [localId] })
         })
         this.notifyUserActivity()
     }

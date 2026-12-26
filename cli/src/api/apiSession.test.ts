@@ -262,6 +262,26 @@ describe('ApiSessionClient input buffered during initialization', () => {
     })
 })
 
+it('confirms a native peer batch as a unit before its echoes, preserving normal single-message ACKs', () => {
+    socketHarness.sockets.length = 0
+    const client = new ApiSessionClient('token', createSession())
+    try {
+        const socket = socketHarness.sockets[0]!
+        const ids = ['ping-peer-a', 'ping-peer-b']
+        client.sendUserMessage('first', undefined, ids[0], { localIds: ids })
+        client.sendUserMessage('second', undefined, ids[1], { localIds: [] })
+        client.sendUserMessage('fix', undefined, 'ping-peer-s', { localIds: ['ping-peer-s'], steered: true })
+        client.sendUserMessage('normal', undefined, 'single')
+        const sent = socket.emitted.filter(row => row.event === 'message' || row.event === 'messages-consumed')
+        expect(sent.map(row => row.event)).toEqual([
+            'messages-consumed', 'message', 'message', 'messages-consumed', 'message', 'message', 'messages-consumed'
+        ])
+        expect(sent[0]?.args[0]).toEqual({ sid: client.sessionId, localIds: ids })
+        expect(sent[3]?.args[0]).toEqual({ sid: client.sessionId, localIds: ['ping-peer-s'], steered: true })
+        expect(sent[6]?.args[0]).toEqual({ sid: client.sessionId, localIds: ['single'] })
+    } finally { client.close() }
+})
+
 describe('ApiSessionClient lazy materialization', () => {
     it('does not connect or materialize without a real user message', async () => {
         socketHarness.sockets.length = 0
@@ -2136,6 +2156,25 @@ describe('ApiSessionClient durable status identity', () => {
 });
 
 describe('ApiSessionClient Codex history replay', () => {
+    it('carries native input ownership when the earlier input is already stored', async () => {
+        socketHarness.sockets.length = 0
+        const client = new ApiSessionClient('token', createSession({ namespace: 'default' }))
+        const socket = socketHarness.sockets[0]!
+        const sent: unknown[] = []
+        socket.emitWithAckImpl = async (event, payload) => {
+            if (event === 'codex-history:lookup') return { ok: true, committedIds: ['ping-peer-first'] }
+            if (event === 'codex-history:append') sent.push(payload)
+            return { ok: true }
+        }
+        try {
+            await client.replayCodexHistory([
+                { role: 'user', localId: 'ping-peer-first', text: 'question' },
+                { role: 'agent', localId: 'codex:reply', inputLocalId: 'ping-peer-first', body: { message: 'private' } }
+            ])
+            expect(sent).toMatchObject([{ messages: [{ localId: 'codex:reply', inputLocalId: 'ping-peer-first' }] }])
+        } finally { client.close() }
+    })
+
     it('stops a background replay before sending another batch when the root closes', async () => {
         socketHarness.sockets.length = 0
         const client = new ApiSessionClient('token', createSession({ namespace: 'default' }))

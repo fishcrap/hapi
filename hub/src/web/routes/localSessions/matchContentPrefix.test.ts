@@ -66,6 +66,27 @@ function harness(candidates: ImportCandidate[], storedBySession: Record<string, 
 }
 
 describe('contentPrefix match', () => {
+    it('aligns a merged peer conversation by consumption, omitting only identified mirrors', () => {
+        const initial = userContent('one')
+        const reply = agentContent('answer', 'done')
+        const second = userContent('two')
+        const stored = [
+            { ...storedMessage('ping-peer-1', initial), invokedAt: 100, seq: 1 },
+            { ...storedMessage('ping-peer-2', second), invokedAt: 200, seq: 2 },
+            { ...storedMessage('codex-desktop:thread-1:0', {
+                ...initial, meta: { ...initial.meta, isTranscriptEcho: true }
+            }), invokedAt: 100, seq: 3 },
+            { ...storedMessage('codex-desktop:thread-1:1', reply), invokedAt: 100, seq: 4 }
+        ]
+        const match = (rows: unknown[]) => matchContentPrefix({
+            ...harness([candidate({ metadata: { codexSessionId: NATIVE_ID, machineId: 'm' } })], { 'hapi-1': stored }),
+            transcript: codexTranscript(rows), nativeIdKeys: KEYS, sourceMachineId: 'm', compareKey: codexCompareKey
+        })
+        expect(match([initial, reply, second])).toMatchObject({ targetSessionId: 'hapi-1', deltaStartIndex: 3 })
+        expect(match([initial, reply, second, userContent('next')])).toMatchObject({ targetSessionId: 'hapi-1', deltaStartIndex: 3 })
+        expect(match([initial, agentContent('answer', 'rewritten'), second])).toMatchObject({ status: 'transcript_diverged' })
+    })
+
     it('blocks the sync when any related candidate is active, delta or not', () => {
         const { candidates, getAllMessages } = harness([candidate({ active: true })], { 'hapi-1': [] })
         const result = matchContentPrefix({

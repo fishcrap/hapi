@@ -2,6 +2,7 @@ import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
+import { PEER_MESSAGE_LOCAL_ID_PREFIX } from '@hapi/protocol';
 import type { CodexAppServerClient } from '../codexAppServerClient';
 import { isIndeterminateError } from '../codexAppServerClient';
 
@@ -185,7 +186,7 @@ export class SharedCodexQueue {
     command(id: string, work: () => Promise<string | null>): Promise<string | null> {
         return this.serial(async () => {
             const existing = this.entries[id];
-            if (existing?.state === 'consumed') { this.consumed([id]); return null; }
+            if (existing?.state === 'consumed') { this.acknowledgeAccepted(id, existing); return null; }
             if (existing && !['rejected', 'canceled'].includes(existing.state)) {
                 this.uncertain([id]); throw new Error('Previous command outcome is unknown; not replaying');
             }
@@ -199,18 +200,36 @@ export class SharedCodexQueue {
         });
     }
 
+    /** Snapshot replay must flush earlier output before a peer ACK. Native
+     * submissions have synthetic batch ids, including after a restart. */
+    hasPeerMembers(id: string): boolean {
+        return !!this.batches[id]?.versions.some(version =>
+            version.members.some(member => member.id.startsWith(PEER_MESSAGE_LOCAL_ID_PREFIX)));
+    }
+
+    /** Repeat the original proof. A redelivery of just one member is not
+     * evidence that it ran alone, or that a detached steer began a turn. */
+    private acknowledgeAccepted(id: string, entry: Entry): void {
+        if (entry.detachedSteer) return this.consumed([id], true);
+        const versions = entry.batchId ? this.batches[entry.batchId]?.versions : undefined;
+        const accepted = versions?.slice().reverse().find(version =>
+            version.status === 'consumed' && version.members.some(member => member.id === id));
+        this.consumed(accepted ? accepted.members.map(member => member.id) : [id]);
+    }
+
     /** History may prove acceptance after execution replacement, before hub
      * redelivery. For a batch synthetic client ID, only an exact accepted
      * content match may acknowledge that version's original members. */
     async committed(id: string): Promise<void>;
-    async committed(id: string, actualContent: unknown): Promise<Array<{ id: string; input: QueueInput }> | undefined>;
-    async committed(id: string, actualContent?: unknown): Promise<Array<{ id: string; input: QueueInput }> | undefined | void> {
+    async committed(id: string, actualContent: unknown): Promise<Array<{ id: string; input: QueueInput; steered?: boolean }> | undefined>;
+    async committed(id: string, actualContent?: unknown): Promise<Array<{ id: string; input: QueueInput; steered?: boolean }> | undefined | void> {
         const batch = this.batches[id];
         if (!batch) {
             const entry = this.entries[id] ??= { state: 'consumed', input: [] };
             entry.state = 'consumed';
-            await this.save(); this.consumed([id]);
-            return undefined;
+            await this.save();
+            this.acknowledgeAccepted(id, entry);
+            return entry.detachedSteer ? [{ id, input: entry.input, steered: true }] : undefined;
         }
         const version = this.matchAccepted(batch, normalizeContent(actualContent));
         // Unproven or ambiguous input never ACKs members and never creates a synthetic row.
@@ -264,6 +283,8 @@ export class SharedCodexQueue {
             if (entry.state !== 'consumed' && entry.state !== 'canceled') {
                 const changed = entry.nativeId !== item.id || JSON.stringify(entry.input) !== JSON.stringify(item.input);
                 entry.nativeId = item.id; entry.input = item.input; entry.state = 'queued';
+                // A restored queue entry proves the steer did not consume it.
+                delete entry.detachedSteer;
                 if (changed) this.mirror?.(id, item.input);
             }
         }
@@ -496,7 +517,7 @@ export class SharedCodexQueue {
     private async enqueueLegacy(id: string, input: QueueInput, resumeInterrupted: boolean): Promise<void> {
         const existing = this.entries[id];
         if (existing && !['rejected', 'canceled', 'released'].includes(existing.state)) {
-            if (existing.state === 'consumed') this.consumed([id]);
+            if (existing.state === 'consumed') this.acknowledgeAccepted(id, existing);
             else await this.reconcileLocked();
             return;
         }
@@ -526,7 +547,7 @@ export class SharedCodexQueue {
     private async enqueueBatched(id: string, input: QueueInput, resumeInterrupted: boolean, batchKey: string): Promise<void> {
         const existing = this.entries[id];
         if (existing && !['rejected', 'canceled', 'released'].includes(existing.state)) {
-            if (existing.state === 'consumed') this.consumed([id]);
+            if (existing.state === 'consumed') this.acknowledgeAccepted(id, existing);
             else await this.reconcileLocked();
             return;
         }
@@ -614,31 +635,42 @@ export class SharedCodexQueue {
         return this.serial(async () => {
             const entry = this.entries[id];
             if (!entry) return 'indeterminate';
-            if (entry.state === 'consumed') return 'consumed';
-            if (entry.state === 'canceled' || entry.state === 'rejected' || entry.state === 'released') {
-                entry.state = 'canceled'; await this.save(); return true;
-            }
-            if (entry.batchId) return this.cancelBatchMember(entry, id);
-            try { await this.reconcileLocked(); }
-            catch { this.uncertain([id]); return 'indeterminate'; }
-            if (this.state(id) === 'consumed') return 'consumed';
-            if (!entry.nativeId) return 'indeterminate';
-            entry.state = 'unknown'; await this.save();
-            try {
-                const result = z.object({ deleted: z.boolean() }).parse(await this.client.request('thread/queue/delete', {
-                    threadId: this.threadId, queuedSubmissionId: entry.nativeId
-                }));
-                if (this.state(id) === 'consumed') return 'consumed';
-                if (result.deleted) { entry.state = 'canceled'; await this.save(); return true; }
-                this.uncertain([id]); return 'indeterminate';
-            } catch { this.uncertain([id]); return 'indeterminate'; }
+            const result = await this.cancelLocked(entry, id);
+            if (result !== 'consumed' && this.state(id) !== 'consumed') return result;
+            // Native acceptance can race any awaited cancel operation. Do
+            // not let a single-row result arrive before the durable proof.
+            await this.writes;
+            this.acknowledgeAccepted(id, entry);
+            return 'consumed';
         });
     }
+
+    private async cancelLocked(entry: Entry, id: string): Promise<boolean | 'consumed' | 'indeterminate'> {
+        if (entry.state === 'consumed') return 'consumed';
+        if (entry.state === 'canceled' || entry.state === 'rejected' || entry.state === 'released') {
+            entry.state = 'canceled'; await this.save(); return true;
+        }
+        if (entry.batchId) return this.cancelBatchMember(entry, id);
+        try { await this.reconcileLocked(); }
+        catch { if (this.state(id) === 'consumed') return 'consumed'; this.uncertain([id]); return 'indeterminate'; }
+        if (this.state(id) === 'consumed') return 'consumed';
+        if (!entry.nativeId) return 'indeterminate';
+        entry.state = 'unknown'; await this.save();
+        try {
+            const result = z.object({ deleted: z.boolean() }).parse(await this.client.request('thread/queue/delete', {
+                threadId: this.threadId, queuedSubmissionId: entry.nativeId
+            }));
+            if (this.state(id) === 'consumed') return 'consumed';
+            if (result.deleted) { entry.state = 'canceled'; await this.save(); return true; }
+            this.uncertain([id]); return 'indeterminate';
+        } catch { if (this.state(id) === 'consumed') return 'consumed'; this.uncertain([id]); return 'indeterminate'; }
+    }
+
     private async cancelBatchMember(entry: Entry, id: string): Promise<boolean | 'consumed' | 'indeterminate'> {
         const batch = this.batches[entry.batchId!];
         if (!batch) return 'indeterminate';
         try { await this.reconcileLocked(); }
-        catch { this.uncertain([id]); return 'indeterminate'; }
+        catch { if (this.state(id) === 'consumed') return 'consumed'; this.uncertain([id]); return 'indeterminate'; }
         if (this.state(id) === 'consumed') return 'consumed';
         // Fail closed while the group's native content is unresolved: no replacement write.
         if (batch.state !== 'queued') return 'indeterminate';
@@ -705,8 +737,11 @@ export class SharedCodexQueue {
                     if (!response.deleted) { this.uncertain([id]); return { steered: false, indeterminate: true }; }
                 } catch { this.uncertain([id]); return { steered: false, indeterminate: true }; }
             } else if (freshInput) {
-                entry = { input: freshInput, state: 'unknown' }; this.entries[id] = entry; await this.save();
+                entry = { input: freshInput, state: 'unknown' }; this.entries[id] = entry;
             } else return { steered: false, error: 'Message not queued' };
+            // The native user item may arrive before the RPC response.
+            entry.detachedSteer = true;
+            await this.save();
             try {
                 await this.client.request('turn/steer', { threadId: this.threadId, expectedTurnId, input: entry.input, clientUserMessageId: id });
                 entry.state = 'consumed'; await this.save(); this.consumed([id], true); return { steered: true };
@@ -714,7 +749,10 @@ export class SharedCodexQueue {
                 if (this.state(id) === 'consumed') return { steered: true };
                 if (isIndeterminateError(error)) { this.uncertain([id]); return { steered: false, indeterminate: true }; }
                 // Definitely rejected; restoring a removed queued item is safe. Never restore an unknown dispatch.
+                delete entry.detachedSteer;
                 if (!freshInput) {
+                    // Persist rejection before the restoring add can take effect.
+                    await this.save();
                     try {
                         const response = z.object({ queuedSubmission: SubmissionSchema }).parse(await this.client.request('thread/queue/add', {
                             threadId: this.threadId, input: entry.input, clientUserMessageId: id

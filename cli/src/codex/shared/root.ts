@@ -311,7 +311,8 @@ export class SharedCodexRoot {
         await this.queue.load();
         this.projection = new SharedCodexProjection(this.session, threadId, (id, content) => this.queue.committed(id, content),
             undefined, async () => record(await this.client.request('thread/read', { threadId, includeTurns: false })).thread,
-            (threadId, item) => this.asyncQuestions.observeItem(threadId, item));
+            (threadId, item) => this.asyncQuestions.observeItem(threadId, item),
+            id => this.queue.hasPeerMembers(id));
         const nativeTitle = normalizeSessionDisplayTitle(record(response.thread).name);
         this.session.updateMetadata(metadata => ({ ...withNativeSessionId(metadata, 'codex', threadId),
             ...(nativeTitle && !metadata.titleLocked && !metadata.name?.trim() ? { name: nativeTitle } : {}),

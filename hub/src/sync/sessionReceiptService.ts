@@ -13,6 +13,7 @@ import {
 } from '@hapi/protocol'
 import { createHash } from 'node:crypto'
 import type { Store } from '../store'
+import { committedMessageTarget } from '../store/messageTarget'
 import { toPublicSessionReceipt, type StoredSessionReceipt } from '../store/sessionReceipts'
 
 /**
@@ -96,7 +97,7 @@ export type SessionReceiptDeps = {
     getSession: (sessionId: string) => ReceiptSessionView | null
     /** Resume the session if it is not active; false when that could not be done now. */
     wake: (sessionId: string) => Promise<boolean>
-    sendMessage: (sessionId: string, payload: { text: string; localId: string }) => Promise<void>
+    sendMessage: (sessionId: string, payload: { text: string; localId: string }, receiptId: string) => Promise<void>
     now?: () => number
     /** Injectable so tests do not wait on real timers. */
     setTimer?: (callback: () => void, delayMs: number) => unknown
@@ -134,7 +135,8 @@ function peerCaller(content: unknown): string | undefined {
 }
 
 function mixedPeerBatch(content: unknown): boolean {
-    return isObject(content) && isObject(content.meta) && content.meta.hapiMixedPeerBatch === true
+    return isObject(content) && isObject(content.meta)
+        && (content.meta.hapiMixedPeerBatch === true || content.meta.hapiUnconfirmedPeerEcho === true || content.meta.hapiPendingBatchAck === true)
 }
 
 function isTurnContinuation(content: unknown): boolean {
@@ -193,9 +195,14 @@ function findSessionReceiptReply(
         return { outcome: { type: 'no-reply', reason: 'mixed-batch' }, replyId: null, sawLaterPrompt: true }
     }
     const owner = peerCaller(task.content)
+    // Pre-upgrade runners stamped the peer id but not the caller field.
+    const peerTask = !!owner || taskLocalId.startsWith(PEER_MESSAGE_LOCAL_ID_PREFIX)
     const otherRecipient = (localId: string, content: unknown) => {
         if (mixedPeerBatch(content)) return true
         const caller = peerCaller(content)
+        // A user steering in the Web UI is not acting as the peer. A
+        // continuation marker alone says nothing about who owns the answer.
+        if (peerTask && !caller) return true
         if (input.otherRecipient) return input.otherRecipient(localId, caller)
         return caller ? caller !== owner : localId.startsWith(PEER_MESSAGE_LOCAL_ID_PREFIX)
     }
@@ -249,7 +256,7 @@ function findSessionReceiptReply(
             // Any later prompt ends the turn, one with no searchable text too (attachments only).
             if (unwrapRoleWrappedRecordEnvelope(row.content)?.role === 'user' && row.invokedAt != null
                 && (row.invokedAt !== task.invokedAt || turnClosed
-                    || (owner && !peerCaller(row.content))
+                    || (peerTask && !peerCaller(row.content))
                     || (row.localId && otherRecipient(row.localId, row.content)))) {
                 sawLaterPrompt = true
                 break
@@ -339,22 +346,19 @@ export class SessionReceiptService {
         // On startup the cache may still be empty. The original SQLite row
         // is sufficient proof even before the parent reconnects.
         if (this.store.messages.lookupQueuedMessage(parentId, localId).status !== 'absent') return true
-        for (const row of this.store.getMessageTargetChain(parentId) ?? []) {
-            if (row.id !== parentId && this.store.messages.lookupQueuedMessage(row.id, localId).status !== 'absent') return true
-            for (const historyId of this.store.sessionRedirects.separateHistories(row.id, row.namespace)) {
-                if (this.store.messages.lookupQueuedMessage(historyId, localId).status === 'invoked') return true
-            }
-        }
-        return false
+        const chain = this.store.getMessageTargetChain(parentId)
+        if (!chain?.length) return false
+        return chain.some(row => row.id !== parentId && this.store.messages.lookupQueuedMessage(row.id, localId).status !== 'absent')
+            || this.store.messages.hasConsumedSystemMessage(chain[0]!.namespace, localId)
     }
 
-    private postOnce(parentId: string, payload: { text: string; localId: string }): Promise<void> {
+    private postOnce(receiptId: string, parentId: string, payload: { text: string; localId: string }): Promise<void> {
         const targetId = this.store.getMessageTargetChain(parentId)?.at(-1)?.id ?? parentId
         const key = JSON.stringify([targetId, payload.localId])
         const pending = this.posting.get(key)
         if (pending) return pending
         // Store writes start at the original id to revalidate the full path.
-        const send = this.deps.sendMessage(parentId, payload)
+        const send = this.deps.sendMessage(parentId, payload, receiptId)
         this.posting.set(key, send)
         const forget = () => { this.posting.delete(key) }
         void send.then(forget, forget)
@@ -494,6 +498,7 @@ export class SessionReceiptService {
         // delivery right away; unsettled ones wait for their child's next
         // heartbeat (or the expiry sweep, for one that is gone).
         for (const receipt of waiting) {
+            if (!receipt.outcome) this.recoverClearedTask(receipt)
             this.track(receipt.childSessionId, receipt.id)
             if (receipt.outcome) {
                 // A reply a `ready` marker closed after the one stored here goes out once this one has.
@@ -551,17 +556,62 @@ export class SessionReceiptService {
         return this.store.sessionReceipts.listPendingChildSessions(parentSessionId)
     }
 
+    /** An old Hub could move an input on clear without moving its receipt.
+     * Only repair a unique match reached through completed clear operations. */
+    private recoverClearedTask(receipt: StoredSessionReceipt): void {
+        const { childSessionId, taskLocalId, parentSessionId } = receipt
+        const chain = this.store.getMessageTargetChain(childSessionId)
+        if (!chain || chain.length < 2) return
+        const matches = chain.filter(row => this.store.messages.getMessageByLocalId(row.id, taskLocalId))
+        if (matches.length !== 1 || matches[0]!.id === childSessionId) return
+        const target = matches[0]!
+        for (const row of chain) {
+            if (row.id === target.id) break
+            const meta = row.metadata
+            if (!isObject(meta) || !meta.supersededBySessionId) return
+        }
+        const owner = peerCaller(this.store.messages.getMessageByLocalId(target.id, taskLocalId)?.content)
+        if (owner && !this.sameParent(parentSessionId, owner)) return
+        const recipients = this.store.sessionReceipts.recipientsForTask(target.id, taskLocalId)
+        if (recipients.some(id => !this.sameParent(parentSessionId, id))) return
+        if (this.store.sessionReceipts.recoverMovedTask(receipt.id, childSessionId, target.id)) {
+            receipt.childSessionId = target.id
+        }
+    }
+
+    /** A clear may reserve a new worker between POST /messages and POST
+     * /receipts. Never guess which occurrence a conflicting local id names. */
+    taskSessions(childId: string, localId: string): string[] {
+        const chain = this.store.getMessageTargetChain(childId) ?? [{ id: childId }]
+        return chain.filter(row => this.store.messages.getMessageByLocalId(row.id, localId)).map(row => row.id)
+    }
+
+    /** Shared with the CLI watcher. A local wait must honor the same
+     * caller binding and completed-clear ownership as a durable receipt. */
+    taskOwner(childSessionId: string, localId: string, parentId: string) {
+        const chain = this.store.getMessageTargetChain(parentId)
+        if (!chain) throw new SessionReceiptParentError()
+        const parentSessionId = committedMessageTarget(chain)?.id ?? parentId
+        const row = this.store.messages.getMessageByLocalId(childSessionId, localId)
+        const meta = isObject(row?.content) && isObject(row.content.meta) ? row.content.meta : {}
+        const owner = typeof meta.hapiCallerInstance === 'string'
+            ? this.store.sessionReceipts.resolveCaller(meta.hapiCallerInstance) : peerCaller(row?.content)
+        if (owner === null || (owner && !this.sameParent(parentSessionId, owner))) throw new SessionReceiptParentError()
+        return { parentSessionId, messageId: row?.id, invoked: row?.invokedAt != null }
+    }
+
     /** Idempotent per (child, parent, message): a second registration returns the first receipt. */
     register(childSessionId: string, request: RegisterSessionReceiptRequest): SessionReceipt {
-        const existing = this.store.sessionReceipts.findLive(
-            childSessionId, request.parentSessionId, request.taskLocalId
-        )
-        if (existing) return toPublicSessionReceipt(existing)
-        const task = this.store.messages.lookupQueuedMessage(childSessionId, request.taskLocalId)
-        const row = task.status === 'invoked' ? task.message
-            : task.status !== 'absent' ? this.store.messages.getMessageById(childSessionId, task.resolvedId) : null
-        const owner = peerCaller(row?.content)
-        if (owner && !this.sameParent(request.parentSessionId, owner)) throw new SessionReceiptParentError()
+        const task = this.taskOwner(childSessionId, request.taskLocalId, request.parentSessionId)
+        request = { ...request, parentSessionId: task.parentSessionId }
+        // A caller may retry under the new leader id while its old row
+        // is still archived. Compare logical parents before reserving a slot.
+        const parents = this.store.sessionReceipts.recipientsForTask(childSessionId, request.taskLocalId)
+        for (const id of parents) {
+            if (!this.sameParent(request.parentSessionId, id)) continue
+            const existing = this.store.sessionReceipts.findLive(childSessionId, id, request.taskLocalId)
+            if (existing) return toPublicSessionReceipt(existing)
+        }
         if (this.store.sessionReceipts.listPendingForParent(request.parentSessionId).length >= SESSION_RECEIPT_MAX_PENDING) {
             throw new SessionReceiptLimitError()
         }
@@ -571,7 +621,7 @@ export class SessionReceiptService {
         this.waitForChild(receipt.id, this.deps.getSession(childSessionId))
         // A fast worker may already have written its ready marker before
         // ping_peer's registration POST. Only trust a closed reply here.
-        if (task.status === 'invoked') {
+        if (task.invoked) {
             const turn = this.replyNow(receipt)
             if (turn.closedReply && turn.closedReply.replyId === turn.replyId) void this.deliver(receipt.id, 'final')
         }
@@ -659,6 +709,7 @@ export class SessionReceiptService {
     }
 
     private replyNow(receipt: StoredSessionReceipt, childActive = true): HeldTurnEnd {
+        if (receipt.outcome?.type === 'canceled') return { outcome: receipt.outcome, replyId: null, sawLaterPrompt: true }
         return findSessionReceiptReply(this.store, {
             childSessionId: receipt.childSessionId,
             taskLocalId: receipt.taskLocalId,
@@ -696,7 +747,8 @@ export class SessionReceiptService {
         const { outcome, replyId } = turnEnd
         // A newer turn end replaces a retry still waiting with an older one.
         this.clearTimer(key)
-        if (outcome?.type !== 'replied' || !receipt.outcome) return
+        if (outcome?.type !== 'replied' || !receipt.outcome || receipt.outcome.type === 'canceled') return
+        if (!this.store.sessionReceipts.canDeliver(receipt.id, receipt.parentSessionId)) return
         const previous = receipt.outcome.type === 'replied' ? receipt.outcome.text : ''
         if (previous === outcome.text) return
         // Not woken for this: a delivered receipt outlives its parent being archived, and an archived
@@ -714,7 +766,7 @@ export class SessionReceiptService {
                     childName: this.deps.getSession(receipt.childSessionId)?.name?.trim() || receipt.childSessionId.slice(0, 8),
                     outcome
                 })
-                await this.postOnce(receipt.parentSessionId, { text, localId })
+                await this.postOnce(receipt.id, receipt.parentSessionId, { text, localId })
             }
             this.store.sessionReceipts.updateDeliveredOutcome(receipt.id, outcome)
         } catch (error) {
@@ -747,6 +799,18 @@ export class SessionReceiptService {
         if (!this.watched.has(sessionId)) return
         this.noteState(sessionId, { thinking: false, active: false })
         this.settleFromTranscript(sessionId)
+    }
+
+    /** Rebind only the watches moved in the queue transaction. Unlike a
+     * merge, the new worker must establish its own heartbeat and idle state. */
+    followMovedTasks(fromId: string, toId: string): void {
+        for (const id of [...(this.watched.get(fromId) ?? [])]) {
+            const receipt = this.store.sessionReceipts.get(id)
+            if (receipt?.childSessionId !== toId || receipt.state !== 'pending') continue
+            this.untrack(id)
+            this.track(toId, id)
+            this.waitForChild(id, this.deps.getSession(toId))
+        }
     }
 
     /**
@@ -821,7 +885,8 @@ export class SessionReceiptService {
         const awaySince = this.awaySince.get(receiptId)
         let delay = RECEIPT_RECHECK_MS
         if (awaySince !== undefined) {
-            delay = Math.min(delay, RECEIPT_AWAY_GRACE_MS - (this.now() - awaySince))
+            const untilGrace = RECEIPT_AWAY_GRACE_MS - (this.now() - awaySince)
+            if (untilGrace > 0) delay = Math.min(delay, untilGrace)
         } else if (child) {
             // The moment `idleAfterReading` waits for. Only while that deadline is still ahead: once it has
             // passed without the rule applying (the child is held up), nothing is gained by looking again soon.
@@ -853,7 +918,7 @@ export class SessionReceiptService {
         if (signal !== 'look') return outcome
         if (this.awayFor(receipt.id, child) >= RECEIPT_AWAY_GRACE_MS) {
             // Gone for long enough: its last word is its reply, and silence about the rest is final.
-            if (outcome?.type === 'replied' || outcome?.type === 'died') return outcome
+            if (outcome?.type === 'replied' || outcome?.type === 'died' || outcome?.type === 'no-reply') return outcome
             if (outcome === null) return { type: 'died', reason: 'it stopped before reading the message' }
         }
         if (outcome?.type === 'canceled') return outcome
@@ -881,6 +946,11 @@ export class SessionReceiptService {
         const receipt = this.store.sessionReceipts.get(receiptId)
         if (!receipt || receipt.state !== 'pending') return
         const now = this.now()
+        if (!this.store.sessionReceipts.canDeliver(receiptId, receipt.parentSessionId)) {
+            this.store.sessionReceipts.markUndeliverable(receiptId, 'failed', now)
+            this.untrack(receiptId)
+            return
+        }
         if (now - receipt.createdAt > SESSION_RECEIPT_MAX_AGE_MS) {
             this.store.sessionReceipts.markUndeliverable(receiptId, 'expired', now)
             this.untrack(receiptId)
@@ -951,7 +1021,7 @@ export class SessionReceiptService {
                     childName: childNow?.name?.trim() || child?.name?.trim() || childId.slice(0, 8),
                     outcome
                 })
-                await this.postOnce(parentId, { text, localId })
+                await this.postOnce(receiptId, parentId, { text, localId })
             }
             this.store.sessionReceipts.markDelivered(receiptId, this.now())
             this.releaseHeldTurnEnd(receiptId)

@@ -34,6 +34,35 @@ async function waitForAttachmentMove(callCount: () => number): Promise<void> {
 }
 
 describe('raw native id merge attachment-I/O race', () => {
+    it('keeps a reactivated later donor’s peer queue and watch together while merging another donor', async () => {
+        const { store, cache } = setup()
+        const add = (tag: string) => cache.getOrCreateSession(tag, claudeMetadata('thread'), null, 'default')
+        const target = add('target')
+        const first = add('first')
+        const later = add('later')
+        cache.markSessionActive(target.id, 100)
+        cache.getSession(first.id)!.updatedAt = 300
+        cache.getSession(later.id)!.updatedAt = 100
+        const merge = cache.mergeSessions.bind(cache)
+        const run = spyOn(cache, 'mergeSessions').mockImplementation(async (...args) => {
+            await merge(...args)
+            if (args[0] !== first.id) return
+            cache.markSessionActive(later.id, 400)
+            store.messages.addMessage(later.id, { role: 'user', content: { type: 'text', text: 'task' } }, 'ping-peer-race')
+            store.sessionReceipts.insert({
+                childSessionId: later.id, parentSessionId: target.id, taskLocalId: 'ping-peer-race', kind: 'turn_end', now: 400
+            })
+        })
+        try {
+            await cache.deduplicateByAgentSessionId(target.id)
+            expect(store.sessions.getSession(first.id)).toBeNull()
+            expect(cache.getSession(later.id)?.active).toBe(true)
+            expect(store.messages.lookupQueuedMessage(later.id, 'ping-peer-race').status).toBe('queued')
+            expect(store.messages.lookupQueuedMessage(target.id, 'ping-peer-race').status).toBe('absent')
+            expect(store.sessionReceipts.listUnsettled()[0]?.childSessionId).toBe(later.id)
+        } finally { run.mockRestore(); store.close() }
+    })
+
     it('keeps a later donor when the target rotates its native id during attachment I/O', async () => {
         const { store, cache } = setup()
         const target = cache.getOrCreateSession('claude-io-target', claudeMetadata('c1'), null, 'default')

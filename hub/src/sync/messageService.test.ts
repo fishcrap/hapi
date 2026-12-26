@@ -672,6 +672,27 @@ describe('MessageService.getQueuedState', () => {
 })
 
 describe('MessageService.cancelQueuedMessage race scenarios', () => {
+    it.each(['consumed', 'moved'])('does not announce a cancellation if the queued row was %s during the RPC', async change => {
+        const store = makeStore()
+        try {
+            const source = makeSession(store, 'source')
+            const replacement = makeSession(store, 'replacement')
+            const msg = store.messages.addMessage(source.id, {
+                role: 'user', content: { type: 'text', text: 'question' }
+            }, 'ping-peer-one')
+            const publisher = makePublisher()
+            const io = makeIo(ack => {
+                if (change === 'moved') store.messages.moveUninvokedMessages(source.id, replacement.id)
+                else store.messages.markMessagesInvoked(source.id, [msg.localId!], 2_000)
+                ack(null, [{ removed: true }])
+            })
+            const service = new MessageService(store, io, publisher as unknown as EventPublisher)
+            const result = await service.cancelQueuedMessage(source.id, msg.id)
+            expect(result.status).toBe(change === 'moved' ? 'busy' : 'invoked')
+            expect(publisher.events.some(event => event.type === 'message-cancelled')).toBe(false)
+        } finally { store.close() }
+    })
+
     describe('indeterminate cancel recheck', () => {
         it('returns invoked when consumption wins during the cancel ACK wait', async () => {
             const store = makeStore()
@@ -832,7 +853,7 @@ describe('MessageService.cancelQueuedMessage race scenarios', () => {
     })
 
     describe('positive consumed ACK', () => {
-        it('returns invoked only when the CLI explicitly confirms consumption', async () => {
+        it.each(['queued', 'dispatching', 'indeterminate'] as const)('honors explicit consumption of a %s row', async state => {
             const store = makeStore()
             const session = makeSession(store, 'race-consumed')
             const msg = store.messages.addMessage(
@@ -840,6 +861,7 @@ describe('MessageService.cancelQueuedMessage race scenarios', () => {
                 { role: 'user', content: { type: 'text', text: 'hello' } },
                 'local-consumed'
             )
+            if (state !== 'queued') store.messages.setMessagesDeliveryState(session.id, ['local-consumed'], state)
             const publisher = makePublisher()
             const io = makeIo((callback) => {
                 callback(null, [{ removed: false, consumed: true }])

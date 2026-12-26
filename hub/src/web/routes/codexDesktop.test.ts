@@ -6,10 +6,13 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Hono } from 'hono'
 import { AGENT_MESSAGE_PAYLOAD_TYPE, notifyBlockerKey, type SyncEvent } from '@hapi/protocol'
+import { codexToTranscript } from '@hapi/protocol/localTranscript'
 import { Store } from '../../store'
+import { computeSessionReceiptOutcome } from '../../sync/sessionReceiptService'
 import { SyncEngine, type Machine } from '../../sync/syncEngine'
 import { RpcRegistry } from '../../socket/rpcRegistry'
 import type { WebAppEnv } from '../middleware/auth'
+import { mergeDuplicateCodexSessionGroups } from './codexExtras'
 import { createCodexDesktopRoutes, getDarwinCodexOpenArgs, importSelectedCodexSessions, type CodexImportedMessageContent } from './codexDesktop'
 
 const originalCodexHome = process.env.CODEX_HOME
@@ -1040,6 +1043,351 @@ describe('Codex Desktop import routes', () => {
         }
     })
 
+    it.each([true, false])('keeps a manually merged leader and its pending receipt (engine: %s)', async online => {
+        const store = new Store(':memory:')
+        const metadata = { path: '/tmp', host: 'h', flavor: 'codex', codexSessionId: 'shared-native' }
+        const target = store.sessions.getOrCreateSession('target', metadata, null, 'default')
+        const old = store.sessions.getOrCreateSession('old', metadata, null, 'default')
+        const member = store.sessions.getOrCreateSession('member', {
+            path: '/tmp', host: 'h', flavor: 'codex', groupLeaderId: old.id
+        }, null, 'default')
+        store.messages.addMessage(target.id, { role: 'agent', content: { type: 'text', text: 'history' } })
+        const task = 'ping-peer-before-merge'
+        store.messages.addMessage(member.id, {
+            role: 'user', content: { type: 'text', text: 'question' }, meta: { peerCallerSessionId: old.id }
+        }, task)
+        const receipt = store.sessionReceipts.insert({
+            childSessionId: member.id, parentSessionId: old.id, taskLocalId: task, kind: 'turn_end', now: Date.now()
+        })
+        const io = { of: () => ({ to: () => ({ emit() {} }) }) }
+        const engine = online ? new SyncEngine(store, io as never, new RpcRegistry(), { broadcast() {} } as never) : null
+        try {
+            const result = await mergeDuplicateCodexSessionGroups({
+                store, namespace: 'default', codexSessionIds: [metadata.codexSessionId], getSyncEngine: () => engine
+            })
+            expect(result).toMatchObject({ success: true, mergedCount: 1 })
+            expect(store.sessions.getSession(old.id)).toBeNull()
+            expect(store.sessionRedirects.resolve(old.id, 'default')).toBe(target.id)
+            expect(store.sessionRedirects.resolveForMessages(old.id, 'default')).toBe(target.id)
+            expect(store.sessions.getSession(member.id)?.metadata).toMatchObject({ groupLeaderId: target.id })
+            expect(store.sessionReceipts.get(receipt.id)).toMatchObject({ state: 'pending', parentSessionId: target.id })
+            if (engine) {
+                expect(engine.getSession(member.id)?.metadata?.groupLeaderId).toBe(target.id)
+                engine.handleSessionAlive({ sid: target.id, time: Date.now() })
+                engine.handleSessionAlive({ sid: member.id, time: Date.now() })
+                store.recordMessagesConsumed(member.id, [task], Date.now(), 'default')
+                store.messages.addMessage(member.id, { role: 'agent', content: { type: 'text', text: 'final reply' } })
+                engine.sessionReceipts.onTurnEndMarker(member.id)
+                await Bun.sleep(0)
+                expect(store.sessionReceipts.get(receipt.id)?.state).toBe('delivered')
+                expect(JSON.stringify(store.messages.getAllMessages(target.id).at(-1)?.content)).toContain('final reply')
+            }
+        } finally {
+            engine?.stop()
+            store.close()
+        }
+    })
+
+    it('keeps distinct watched tasks with identical text and follows the surviving worker', async () => {
+        const store = new Store(':memory:')
+        const metadata = { path: '/tmp', host: 'h', flavor: 'codex', codexSessionId: 'shared-worker' }
+        const target = store.sessions.getOrCreateSession('target', metadata, null, 'default')
+        const old = store.sessions.getOrCreateSession('old', metadata, null, 'default')
+        const parent = store.sessions.getOrCreateSession('parent', { path: '/tmp', host: 'h' }, null, 'default')
+        const input = { role: 'user', content: { type: 'text', text: 'same text' }, meta: { peerCallerSessionId: parent.id } }
+        store.messages.addMessage(target.id, input, 'ping-peer-other')
+        store.messages.addMessage(target.id, { role: 'agent', content: { type: 'text', text: 'history' } })
+        store.messages.addMessage(target.id, { role: 'agent', content: { type: 'text', text: 'more' } })
+        store.messages.addMessage(old.id, input, 'ping-peer-held')
+        store.messages.markMessagesIndeterminate(old.id, ['ping-peer-held'])
+        const task = 'ping-peer-copy'
+        store.messages.addMessage(old.id, input, task)
+        const engine = new SyncEngine(store, { of: () => ({ to: () => ({ emit() {} }) }) } as never,
+            new RpcRegistry(), { broadcast() {} } as never)
+        try {
+            engine.handleSessionAlive({ sid: parent.id, time: Date.now() })
+            const receipt = engine.sessionReceipts.register(old.id, { parentSessionId: parent.id, taskLocalId: task, kind: 'turn_end' })
+            await mergeDuplicateCodexSessionGroups({
+                store, namespace: 'default', codexSessionIds: [metadata.codexSessionId], getSyncEngine: () => engine
+            })
+            expect(store.sessionReceipts.get(receipt.id)?.childSessionId).toBe(target.id)
+            expect(store.messages.lookupQueuedMessage(target.id, task).status).toBe('queued')
+            expect(store.messages.lookupQueuedMessage(target.id, 'ping-peer-held').status).toBe('indeterminate')
+            engine.handleSessionAlive({ sid: target.id, time: Date.now() })
+            store.recordMessagesConsumed(target.id, [task], Date.now(), 'default')
+            store.messages.addMessage(target.id, { role: 'agent', content: { type: 'text', text: 'final reply' } })
+            engine.sessionReceipts.onTurnEndMarker(target.id)
+            await Bun.sleep(0)
+            expect(store.sessionReceipts.get(receipt.id)?.state).toBe('delivered')
+            expect(JSON.stringify(store.messages.getAllMessages(parent.id).at(-1)?.content)).toContain('final reply')
+        } finally {
+            engine.stop()
+            store.close()
+        }
+    })
+
+    it.each(['steer', 'repeat', 'mirror', 'mirror-reply', 'repeated-web'])('keeps the peer turn intact on manual merge (%s)', async mode => {
+        const store = new Store(':memory:')
+        const native = 'shared-thread'
+        const meta = { path: '/tmp', host: 'h', flavor: 'codex', codexSessionId: native }
+        const source = store.sessions.getOrCreateSession('source', meta, null, 'default')
+        const target = store.sessions.getOrCreateSession('target', meta, null, 'default')
+        const parent = store.sessions.getOrCreateSession('parent', { path: '/tmp', host: 'h' }, null, 'default')
+        const io = { of: () => ({ to: () => ({ emit() {} }) }) }
+        const engine = new SyncEngine(store, io as never, new RpcRegistry(), { broadcast() {} } as never)
+        const task = 'ping-peer-a'
+        const steer = 'ping-peer-b'
+        const reply = (id: string, at: number) => {
+            store.messages.addMessage(id, { role: 'agent', content: { type: 'text', text: 'final' } }, undefined, null, at)
+            store.messages.addMessage(id, { role: 'agent', content: { type: 'event', data: { type: 'ready' } } }, undefined, null, at + 1)
+        }
+        const ask = (localId: string, at: number) => {
+            store.messages.addMessage(source.id, {
+                role: 'user', content: { type: 'text', text: localId }, meta: { peerCallerSessionId: parent.id }
+            }, localId, null, at)
+            store.recordMessagesConsumed(source.id, [localId], at, 'default', { steered: localId === steer })
+        }
+        try {
+            engine.handleSessionAlive({ sid: parent.id, time: Date.now() })
+            for (let i = 0; i < 6; i++) {
+                store.messages.addMessage(target.id, { role: 'agent', content: { type: 'text', text: 'history ' + i } }, undefined, null, i)
+            }
+            const web = (id: string, at: number) => {
+                const localId = 'web-' + String(at)
+                store.messages.addMessage(id, {
+                    role: 'user', content: { type: 'text', text: 'continue' }, meta: { sentFrom: 'webapp' }
+                }, localId, null, at)
+                store.recordMessagesConsumed(id, [localId], at, 'default')
+            }
+            if (mode === 'repeat') reply(target.id, 50)
+            if (mode === 'repeated-web') web(target.id, 50)
+            ask(task, 100)
+            if (mode === 'steer') ask(steer, 120)
+            if (mode === 'mirror' || mode === 'mirror-reply') {
+                store.messages.addImportedMessage(target.id, {
+                    role: 'user', content: { type: 'text', text: task }, meta: { sentFrom: 'cli' }
+                }, 'codex:' + native + ':user:7', 110)
+            }
+            reply(source.id, 140)
+            if (mode === 'mirror-reply') reply(target.id, 140)
+            const register = (child: string, taskLocalId: string) => engine.sessionReceipts.register(child, {
+                parentSessionId: parent.id, taskLocalId, kind: 'turn_end'
+            })
+            if (mode === 'steer' || mode === 'repeated-web') {
+                register(source.id, task)
+                await Bun.sleep(0)
+                expect(store.messages.countMessages(parent.id)).toBe(1)
+            }
+            if (mode === 'repeated-web') {
+                web(source.id, 150)
+                store.messages.addMessage(source.id, {
+                    role: 'agent', content: { type: 'text', text: 'private' }
+                }, undefined, null, 160)
+                store.messages.addMessage(source.id, {
+                    role: 'agent', content: { type: 'event', data: { type: 'ready' } }
+                }, undefined, null, 161)
+            }
+            await mergeDuplicateCodexSessionGroups({
+                store, namespace: 'default', codexSessionIds: [native], getSyncEngine: () => engine
+            })
+            register(target.id, mode === 'steer' ? steer : task)
+            engine.sessionReceipts.onTurnEndMarker(target.id)
+            await Bun.sleep(0)
+            expect(store.messages.countMessages(parent.id)).toBe(1)
+            expect(JSON.stringify(store.messages.getAllMessages(parent.id)[0]?.content)).toContain('final')
+            const history = store.messages.getAllMessages(target.id)
+            const occurrences = (text: string) => history.filter(row => JSON.stringify(row.content).includes(text)).length
+            const visible = engine.getMessagesPage(target.id, { limit: 50 }).messages
+            expect(visible.filter(row => JSON.stringify(row.content).includes(task))).toHaveLength(1)
+            if (mode === 'repeated-web') expect(occurrences('continue')).toBe(2)
+            expect(occurrences('final')).toBe(mode === 'repeat' ? 2 : 1)
+        } finally { engine.stop(); store.close() }
+    })
+
+    it.each(['desktop', 'native'])('matches at most one repeated %s input to a peer task', async mode => {
+        const store = new Store(':memory:')
+        try {
+            const id = 'same-thread'
+            const metadata = { flavor: 'codex', path: '/tmp', host: 'h', codexSessionId: id }
+            const source = store.sessions.getOrCreateSession('peer', metadata, null, 'default')
+            const target = store.sessions.getOrCreateSession('mirror', metadata, null, 'default')
+            const localId = 'ping-peer-continue'
+            const user = { role: 'user', content: { type: 'text', text: 'continue' }, meta: { sentFrom: 'cli' } } as const
+            const reply = (message: string) => ({
+                role: 'agent', content: { type: 'codex', data: { type: 'message', message } }, meta: { sentFrom: 'cli' }
+            } as const)
+            store.messages.addMessage(source.id, { ...user, meta: { sentFrom: 'webapp', peerCallerSessionId: 'parent' } }, localId, null, 100)
+            store.recordMessagesConsumed(source.id, [localId], 110, 'default')
+            if (mode === 'native') {
+                store.messages.addMessage(source.id, { role: 'agent', content: { type: 'event', data: { type: 'ready' } } }, undefined, null, 200)
+            }
+            const imported = codexToTranscript({
+                id, title: 'thread', file: '/tmp/test.jsonl', modifiedAt: 300,
+                messages: [user, reply('first answer'), user, reply('human answer')]
+            })
+            for (const [index, row] of imported.messages.entries()) {
+                const key = mode === 'desktop' ? row.id : 'codex:' + id + ':user:' + index
+                const at = mode === 'desktop' ? 300 : [115, 130, 155, 170][index]!
+                store.messages.addImportedMessage(target.id, row.content, key, at)
+            }
+            await mergeDuplicateCodexSessionGroups({ store, namespace: 'default', codexSessionIds: [id] })
+            const history = store.messages.getAllMessages(target.id)
+            expect(history.filter(row => JSON.stringify(row.content).includes('isTranscriptEcho'))).toHaveLength(1)
+            expect(computeSessionReceiptOutcome(store, {
+                childSessionId: target.id, taskLocalId: localId, childActive: true
+            })).toEqual({ type: 'replied', text: 'first answer' })
+        } finally { store.close() }
+    })
+
+    it.each([false, true])('orders untimed Desktop replies before the next peer (live survives: %s)', async liveSurvives => {
+        for (const sameTime of [false, true]) {
+            const store = new Store(':memory:')
+            try {
+                const id = 'mixed-turns'
+                const meta = { path: '/tmp', host: 'host', flavor: 'codex', codexSessionId: id }
+                const live = store.sessions.getOrCreateSession('live', meta, null, 'default')
+                const desktop = store.sessions.getOrCreateSession('desktop', meta, null, 'default')
+                const user = (text: string) => ({ role: 'user', content: { type: 'text', text }, meta: { sentFrom: 'cli' } } as const)
+                const { messages } = codexToTranscript({
+                    id, title: id, file: '/tmp/thread.jsonl', modifiedAt: 300, messages: [
+                        user('one'),
+                        { role: 'agent', content: { type: 'codex', data: { type: 'message', message: 'one only' } }, meta: { sentFrom: 'cli' } },
+                        user('two')
+                    ]
+                })
+                if (liveSurvives) {
+                    for (const text of ['older', 'history']) {
+                        store.messages.addMessage(live.id, { role: 'agent', content: { type: 'text', text } }, undefined, null, 50)
+                    }
+                }
+                for (const who of ['one', 'two']) {
+                    const task = 'ping-peer-' + who
+                    store.messages.addMessage(live.id, { ...user(who), meta: { peerCallerSessionId: who } }, task, null, 70)
+                    store.recordMessagesConsumed(live.id, [task], sameTime || who === 'one' ? 100 : 200, 'default')
+                }
+                for (const row of messages) store.messages.addImportedMessage(desktop.id, row.content, row.id, 300)
+                await mergeDuplicateCodexSessionGroups({ store, namespace: 'default', codexSessionIds: [id] })
+                const childSessionId = liveSurvives ? live.id : desktop.id
+                const outcome = (who: string) => computeSessionReceiptOutcome(store, {
+                    childSessionId, taskLocalId: 'ping-peer-' + who, childActive: true
+                })
+                expect(outcome('one')).toEqual({ type: 'replied', text: 'one only' })
+                expect(outcome('two')).toEqual({ type: 'no-reply' })
+                expect(store.messages.getMessageByLocalId(childSessionId, messages[1]!.id))
+                    .toMatchObject({ createdAt: 300, receivedAt: 300 })
+            } finally { store.close() }
+        }
+    })
+
+    it('keeps a single copy of the ordinary Desktop history preceding an extra peer task', async () => {
+        const store = new Store(':memory:')
+        try {
+            const id = 'prefix-thread'
+            const metadata = { flavor: 'codex', path: '/tmp', host: 'h', codexSessionId: id }
+            const live = store.sessions.getOrCreateSession('live', metadata, null, 'default')
+            const desktop = store.sessions.getOrCreateSession('desktop', metadata, null, 'default')
+            const { messages } = codexToTranscript({
+                id, title: id, file: '/tmp/history.jsonl', modifiedAt: 1000,
+                messages: ['one', 'two'].flatMap(text => [
+                    { role: 'user', content: { type: 'text', text }, meta: { sentFrom: 'cli' } } as const,
+                    { role: 'agent', content: { type: 'codex', data: { type: 'message', message: text + ' answer' } },
+                        meta: { sentFrom: 'cli' } } as const
+                ])
+            })
+            for (const [index, row] of messages.entries()) {
+                store.messages.addImportedMessage(live.id, row.content, 'live-' + index, 100 + index)
+                store.messages.addImportedMessage(desktop.id, row.content, row.id, 1000)
+            }
+            store.messages.addMessage(live.id, { role: 'user', content: { type: 'text', text: 'task' } }, 'ping-peer-extra', null, 200)
+            store.recordMessagesConsumed(live.id, ['ping-peer-extra'], 210, 'default')
+            await mergeDuplicateCodexSessionGroups({ store, namespace: 'default', codexSessionIds: [id] })
+            expect(store.messages.countMessages(live.id)).toBe(5)
+        } finally { store.close() }
+    })
+
+    it('does not settle a later task from a ready marker copied during a merge', async () => {
+        const store = new Store(':memory:')
+        const native = 'historical-ready'
+        const metadata = { path: '/tmp', host: 'h', flavor: 'codex', codexSessionId: native }
+        const old = store.sessions.getOrCreateSession('old', metadata, null, 'default')
+        const live = store.sessions.getOrCreateSession('live', metadata, null, 'default')
+        const parent = store.sessions.getOrCreateSession('home', { host: 'h', path: '/tmp' }, null, 'default')
+        const engine = new SyncEngine(store, { of: () => ({ to: () => ({ emit() {} }) }) } as never,
+            new RpcRegistry(), { broadcast() {} } as never)
+        try {
+            engine.handleSessionAlive({ sid: parent.id, time: Date.now() })
+            store.messages.addMessage(old.id, {
+                role: 'agent', content: { type: 'event', data: { type: 'ready' } }
+            }, undefined, null, 100)
+            const taskLocalId = 'ping-peer-later'
+            store.messages.addMessage(live.id, {
+                role: 'user', content: { type: 'text', text: 'task' }, meta: { peerCallerSessionId: parent.id }
+            }, taskLocalId, null, 150)
+            store.recordMessagesConsumed(live.id, [taskLocalId], 200, 'default')
+            store.messages.addMessage(live.id, { role: 'agent', content: { type: 'text', text: 'progress' } }, undefined, null, 220)
+            const watch = engine.sessionReceipts.register(live.id, { parentSessionId: parent.id, taskLocalId, kind: 'turn_end' })
+            await mergeDuplicateCodexSessionGroups({
+                store, namespace: 'default', codexSessionIds: [native], getSyncEngine: () => engine
+            })
+            await Bun.sleep(0)
+            expect(store.sessionReceipts.get(watch.id)?.state).toBe('pending')
+            expect(store.messages.countMessages(parent.id)).toBe(0)
+            store.messages.addMessage(live.id, { role: 'agent', content: { type: 'text', text: 'final' } }, undefined, null, 250)
+            engine.sessionReceipts.onTurnEndMarker(live.id)
+            await Bun.sleep(0)
+            expect(JSON.stringify(store.messages.getAllMessages(parent.id)[0]?.content)).toContain('final')
+        } finally { engine.stop(); store.close() }
+    })
+
+    it('rolls back copied prompts, jobs and receipts when the donor cannot transfer its members', async () => {
+        const store = new Store(':memory:')
+        const native = 'failed-handoff'
+        const meta = { path: '/tmp', host: 'h', flavor: 'codex', codexSessionId: native }
+        const source = store.sessions.getOrCreateSession('source', meta, null, 'default')
+        const target = store.sessions.getOrCreateSession('target', { ...meta, groupLeaderId: 'gone' }, null, 'default')
+        const parent = store.sessions.getOrCreateSession('member', { path: '/tmp', host: 'h', groupLeaderId: source.id }, null, 'default')
+        const io = { of: () => ({ to: () => ({ emit() {} }) }) }
+        const engine = new SyncEngine(store, io as never, new RpcRegistry(), { broadcast() {} } as never)
+        try {
+            const task = 'ping-peer-failure'
+            for (const text of ['a', 'b']) store.messages.addMessage(target.id, { role: 'agent', content: { type: 'text', text } })
+            store.messages.addMessage(source.id, {
+                role: 'user', content: { type: 'text', text: 'question' }, meta: { peerCallerSessionId: parent.id }
+            }, task)
+            const watch = engine.sessionReceipts.register(source.id, { parentSessionId: parent.id, taskLocalId: task, kind: 'turn_end' })
+            store.sessionJobs.upsert(source.id, 'sync', { label: 'sync', status: 'running', runId: 'test', remaining: 2 })
+            await expect(mergeDuplicateCodexSessionGroups({
+                store, namespace: 'default', codexSessionIds: [native], getSyncEngine: () => engine
+            })).rejects.toThrow('Cannot transfer members')
+            expect(store.messages.lookupQueuedMessage(target.id, task).status).toBe('absent')
+            expect(store.messages.lookupQueuedMessage(source.id, task).status).toBe('queued')
+            expect(store.sessionReceipts.get(watch.id)?.childSessionId).toBe(source.id)
+            expect(store.sessionJobs.getPrimaryRunning(source.id)?.key).toBe('sync')
+            expect(store.sessionJobs.getPrimaryRunning(target.id)).toBeNull()
+            expect(store.sessionRedirects.resolve(source.id, 'default')).toBeNull()
+            expect(engine.getSession(source.id)?.metadata?.jobsTransferredToSessionId).toBeUndefined()
+        } finally { engine.stop(); store.close() }
+    })
+
+    it('refuses conflicting copies of a peer task before changing either session', async () => {
+        const store = new Store(':memory:')
+        try {
+            const metadata = { path: '/tmp', host: 'h', flavor: 'codex', codexSessionId: 'shared-collision' }
+            for (const id of ['target', 'source']) {
+                store.sessions.getOrCreateSession(id, metadata, null, 'default', undefined, undefined, undefined, id)
+                store.messages.addMessage(id, {
+                    role: 'user', content: { type: 'text', text: 'same text' }, meta: { peerCallerSessionId: 'owner-' + id }
+                }, 'ping-peer-collision')
+            }
+            await expect(mergeDuplicateCodexSessionGroups({
+                store, namespace: 'default', codexSessionIds: [metadata.codexSessionId]
+            })).rejects.toThrow('conflicting peer messages')
+            expect(store.sessions.getSessionsByNamespace('default')).toHaveLength(2)
+            expect(store.messages.countMessages('target')).toBe(1)
+            expect(store.messages.countMessages('source')).toBe(1)
+        } finally { store.close() }
+    })
+
     it('does not duplicate a prompt that the live projection and the importer both hold', async () => {
         // The live Codex projection and the Desktop importer mirror the same
         // prompt under two different local ids. Keying on the native
@@ -1089,7 +1437,8 @@ describe('Codex Desktop import routes', () => {
             transferBlockedAck: () => {},
             assertSessionDeletable: () => {},
             transferAttachedJobs: () => {},
-            deleteSession: async (sessionId: string) => {
+            deleteSession: async (sessionId: string, options: { copyHistory: () => void }) => {
+                options.copyHistory()
                 store.sessions.deleteSession(sessionId, 'default')
             },
             handleRealtimeEvent: () => {},
@@ -2934,7 +3283,8 @@ describe('Codex Desktop import routes', () => {
             transferAttachedJobs: (fromSessionId: string, toSessionId: string) => {
                 store.sessionJobs.transfer(fromSessionId, toSessionId)
             },
-            deleteSession: async (sessionId: string) => {
+            deleteSession: async (sessionId: string, options: { copyHistory: () => void }) => {
+                options.copyHistory()
                 store.sessions.deleteSession(sessionId, 'default')
             },
             handleRealtimeEvent: () => {},

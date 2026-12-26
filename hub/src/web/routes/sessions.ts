@@ -322,7 +322,7 @@ export function createSessionsRoutes(
                 // Same allocator as SSE emits — equal-ms terminal patches stay applyable.
                 attachedJobUpdatedAt: attachedJobVersions.get(session.id) ?? 0
             })
-            if ((groupLeaderId || order === 'updatedAt') && summary.metadata?.groupLeaderId) {
+            if (summary.metadata?.groupLeaderId) {
                 summary.metadata.groupLeaderId = discovery.leaderOf(session) ?? undefined
             }
             return {
@@ -2008,6 +2008,7 @@ export function createSessionsRoutes(
             return c.json({ ok: true })
         } catch (error) {
             const message = error instanceof Error ? error.message : 'Failed to delete session'
+            if (message.includes('OpenCode /clear')) return c.json({ code: 'clear_unavailable', error: message }, 409)
             // Map lifecycle conflicts to 409 (active race, or running attached job)
             if (message.includes('active') || message.includes('attached job')) {
                 return c.json({ error: message }, 409)

@@ -1,3 +1,4 @@
+import { PEER_MESSAGE_LOCAL_ID_PREFIX } from '@hapi/protocol';
 import { CodexRoundDuration } from '../utils/roundDuration';
 import { CodexGenerationLedger } from '../utils/codexGenerationLedger';
 import { createHash } from 'node:crypto';
@@ -54,6 +55,9 @@ function turnTimestamp(value: unknown): number | undefined {
 type HistoryReplay = {
     converter: AppServerEventConverter;
     rows: Map<string, CodexHistoryRow>;
+    hasPeer: boolean;
+    lastInput?: { turnId: string; localId: string };
+    flush: () => Promise<void>;
     agentKeys: Set<string>;
     turns: Map<string, string>;
 };
@@ -78,9 +82,10 @@ export class SharedCodexProjection {
     private readonly compactionSummaries: CodexCompactionSummaryLookup;
     private summaryThread?: { id: string | undefined; path: string | undefined };
     constructor(private readonly session: ApiSessionClient, readonly threadId: string,
-        private readonly committed: (id: string, content?: unknown) => Promise<void | Array<{ id: string; input: unknown }>>,
+        private readonly committed: (id: string, content?: unknown) => Promise<void | Array<{ id: string; input: unknown; steered?: boolean }>>,
         private readonly parentThreadId?: string, private readonly readSummaryThread?: () => Promise<unknown>,
-        private readonly observeItem?: (threadId: string, item: unknown) => void) {
+        private readonly observeItem?: (threadId: string, item: unknown) => void,
+        private readonly isPeerBatch?: (id: string) => boolean) {
         this.compactionSummaries = new CodexCompactionSummaryLookup(threadId);
         if (!parentThreadId) {
             const metadata = session.getMetadata();
@@ -165,7 +170,11 @@ export class SharedCodexProjection {
         } : { ...body, id };
         if (replay) {
             replay.agentKeys.add(key);
-            replay.rows.set(id, { localId: id, role: 'agent', body: message });
+            const input = replay.lastInput;
+            replay.rows.set(id, {
+                localId: id, role: 'agent', body: message,
+                ...(input && input.turnId === body.turn_id ? { inputLocalId: input.localId } : {})
+            });
         } else {
             this.session.sendAgentMessage(message, id);
         }
@@ -277,9 +286,14 @@ export class SharedCodexProjection {
                 const aliases = await this.committed(id, item.content);
                 const currentMetadata = this.session.getMetadata();
                 let needsPublish = false;
-                for (const member of aliases ?? [{ id, input: item.content }]) {
+                const members = aliases ?? [{ id, input: item.content }];
+                const peerBatch = members.some(member => member.id.startsWith(PEER_MESSAGE_LOCAL_ID_PREFIX));
+                if (replay && peerBatch) replay.hasPeer = true;
+                let confirmed = false;
+                for (const member of members) {
                     if (turnId && replay) {
                         replay.turns.set(member.id, turnId);
+                        replay.lastInput = { turnId, localId: member.id };
                     } else if (turnId) {
                         const isHistoryPoint = this.rememberTurn(member.id, turnId);
                         if (currentMetadata?.conversationHistoryTurns?.[member.id] !== turnId
@@ -295,7 +309,15 @@ export class SharedCodexProjection {
                             replay.rows.set(member.id, { localId: member.id, role: 'user', text: displayText });
                         }
                     } else if (displayText) {
-                        this.session.sendUserMessage(displayText, undefined, member.id);
+                        if (peerBatch) {
+                            this.session.sendUserMessage(displayText, undefined, member.id, {
+                                localIds: confirmed ? [] : members.map(original => original.id),
+                                steered: aliases?.[0]?.steered
+                            });
+                            confirmed = true;
+                        } else {
+                            this.session.sendUserMessage(displayText, undefined, member.id);
+                        }
                     }
                 }
                 if (!fromHistory || needsPublish) this.publishHistoryMetadata(needsPublish);
@@ -468,15 +490,20 @@ export class SharedCodexProjection {
         if (legacy && !legacy[this.parentThreadId ?? this.threadId]) return;
         // Keep replay rows and fork points private until the Hub confirms
         // persistence. Live events may publish metadata during that wait.
+        const rows = new Map<string, CodexHistoryRow>();
         const replay: HistoryReplay | undefined = deliver ? {
-            converter: new AppServerEventConverter(), rows: new Map(), agentKeys: new Set(), turns: new Map()
+            converter: new AppServerEventConverter(), rows, agentKeys: new Set(), turns: new Map(), hasPeer: false,
+            flush: async () => {
+                if (rows.size) await deliver([...rows.values()]);
+                rows.clear();
+            }
         } : undefined;
         let settled = false;
         try {
             await this.projectHistory(turns, legacy?.[this.threadId], replay, shouldStop);
             if (shouldStop?.()) return;
-            if (replay && deliver) {
-                if (replay.rows.size) await deliver([...replay.rows.values()]);
+            if (replay) {
+                await replay.flush();
                 if (shouldStop?.()) return;
                 for (const [id, turn] of replay.turns) this.rememberTurn(id, turn);
             }
@@ -506,6 +533,18 @@ export class SharedCodexProjection {
                 const pendingTitle = requestedTitle(record(item));
                 if (!this.parentThreadId && string(record(item).id) && pendingTitle && !this.completedTitles.has(titleKey)) {
                     this.pendingTitles.set(titleKey, pendingTitle);
+                }
+                // committed() immediately acknowledges an existing queued
+                // prompt. Persist the prior turn before that ACK can make
+                // the next peer the owner of its answer. Keep ordinary
+                // non-peer backlog batched for reconnect performance.
+                if (replay && !this.parentThreadId && record(item).type === 'userMessage') {
+                    const id = string(record(item).clientId ?? record(item).clientUserMessageId);
+                    if (replay.hasPeer || (id && (id.startsWith(PEER_MESSAGE_LOCAL_ID_PREFIX) || this.isPeerBatch?.(id)))) {
+                        await replay.flush();
+                        replay.hasPeer = false;
+                        if (shouldStop?.()) return;
+                    }
                 }
                 await this.project('item/started', params, undefined, true, undefined, replay);
                 // Active snapshots can contain partial assistant text. Do not

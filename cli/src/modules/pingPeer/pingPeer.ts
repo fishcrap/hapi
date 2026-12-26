@@ -1174,6 +1174,7 @@ export type InspectPeerMessage = {
     invokedAt?: number | null
     peerCallerSessionId?: string
     mixedPeerBatch?: boolean
+    boundCaller?: boolean
 }
 
 export type InspectPeerResult = {
@@ -1292,7 +1293,8 @@ async function fetchSessionMessages(
             ...(watch ? {
                 seq: typeof row.seq === 'number' ? row.seq : undefined,
                 peerCallerSessionId: typeof meta?.peerCallerSessionId === 'string' ? meta.peerCallerSessionId : undefined,
-                mixedPeerBatch: meta?.hapiMixedPeerBatch === true,
+                boundCaller: typeof meta?.hapiCallerInstance === 'string',
+                mixedPeerBatch: meta?.hapiMixedPeerBatch === true || meta?.hapiUnconfirmedPeerEcho === true || meta?.hapiPendingBatchAck === true,
                 invokedAt: typeof row.invokedAt === 'number' ? row.invokedAt : null
             } : {}),
             ...(typeof row.localId === 'string' ? { localId: row.localId } : {})
@@ -1561,31 +1563,71 @@ export async function forwardPeerReply(options: ForwardPeerReplyOptions): Promis
     let canceled = false
     let consumed = false
     let anchor: { at: number; seq: number } | undefined
+    let workerId = options.peerSessionId
+    let recipient = options.callerSessionId
+    // Bind to a specific prompt, not simply the newest session. A consumed
+    // task stays in native history while a queued task can move on /clear.
+    const rebind = async (jwt: string, task?: InspectPeerMessage): Promise<boolean> => {
+        const response = await http.get(
+            `${apiUrl}/api/sessions/${encodeURIComponent(options.peerSessionId)}/peer-task`,
+            { headers: authHeaders(jwt), params: { localId: options.taskLocalId, parentSessionId: options.callerSessionId },
+                timeout: 10_000, validateStatus: () => true }
+        )
+        if (response.status === 404 && response.data?.code === 'task_not_found') {
+            canceled = true
+            return true
+        }
+        if (response.status >= 500) throw new Error('Peer task location is uncertain')
+        if (response.status === 409 || response.status === 403 || response.data?.code === 'parent_not_found') {
+            throw new PingPeerError('ambiguous', 'Cannot verify the peer task owner')
+        }
+        const target = response.data?.sessionId
+        if (task && (response.status !== 200 || !target || typeof response.data?.parentSessionId !== 'string'
+            || (target === workerId && response.data.messageId !== task.id))) {
+            throw new PingPeerError('ambiguous', 'Peer task identity changed while waiting for a reply')
+        }
+        if (task) recipient = response.data.parentSessionId
+        if (response.status !== 200 || typeof target !== 'string' || !target || target === workerId) return false
+        workerId = target
+        anchor = undefined
+        endedPolls = idlePolls = 0
+        return true
+    }
     const finished = () => endedPolls >= 2 || idlePolls >= IDLE_FALLBACK_POLLS
     while (!canceled && !finished() && now() < deadline) {
         await sleep(REPLY_POLL_MS)
         try {
             const jwt = await exchangeJwt(apiUrl, accessToken, http)
-            const session = await getSession(apiUrl, jwt, options.peerSessionId, http)
+            const session = await getSession(apiUrl, jwt, workerId, http).catch(async error => {
+                if (error instanceof PingPeerError && error.code === 'not_found' && await rebind(jwt)) return null
+                throw error
+            })
+            if (!session) continue
             name = resolvePeerSessionLabel(session)
             // Anchor once on the task row, then page forward from it. Queued rows are always on the latest
             // page; a consumed row sits at its invokedAt.
             if (!anchor) {
-                const { messages: latest } = await fetchSessionMessages(apiUrl, jwt, options.peerSessionId, 50, http, true)
+                const { messages: latest } = await fetchSessionMessages(apiUrl, jwt, workerId, 50, http, true)
                 const row = latest.find((m) => m.localId === options.taskLocalId)
                 if (row?.createdAt != null) anchor = cursorBefore(row.createdAt)
             }
-            let rows = anchor ? await fetchRowsAfter(apiUrl, jwt, options.peerSessionId, anchor, http) : []
+            let rows = anchor ? await fetchRowsAfter(apiUrl, jwt, workerId, anchor, http) : []
             let task = rows.find((m) => m.localId === options.taskLocalId)
             if (!task) {
-                const state = await fetchTaskState(apiUrl, jwt, options.peerSessionId, options.taskLocalId, http)
+                const state = await fetchTaskState(apiUrl, jwt, workerId, options.taskLocalId, http)
                 // The hub deletes canceled rows.
+                if (state.state === 'gone' && await rebind(jwt)) continue
                 canceled = state.state === 'gone'
                 if (state.state !== 'invoked') throw new PingPeerError('not_found', 'task row not found')
                 anchor = cursorBefore(state.invokedAt)
-                rows = await fetchRowsAfter(apiUrl, jwt, options.peerSessionId, anchor, http)
+                rows = await fetchRowsAfter(apiUrl, jwt, workerId, anchor, http)
                 task = rows.find((m) => m.localId === options.taskLocalId)
                 if (!task) throw new PingPeerError('not_found', 'task row not found')
+            }
+            // A local id can be reused after cancellation. A Hub with
+            // instance-aware prompts can also verify a legitimate handoff.
+            if (task.peerCallerSessionId && task.peerCallerSessionId !== options.callerSessionId && !task.boundCaller) {
+                throw new PingPeerError('ambiguous', 'Peer task belongs to another caller')
             }
             consumed = task.invokedAt != null
             // Stop before another caller's turn, including a peer that did
@@ -1593,7 +1635,7 @@ export async function forwardPeerReply(options: ForwardPeerReplyOptions): Promis
             // Keep the ordinary two-reply report for same-caller follow-ups.
             mixedBatch = task.mixedPeerBatch === true
             const tail = rows.slice(rows.indexOf(task) + 1)
-            const knownPeerTask = !!task.peerCallerSessionId
+            const knownPeerTask = !!task.peerCallerSessionId || options.taskLocalId.startsWith(PEER_MESSAGE_LOCAL_ID_PREFIX)
             const boundary = tail.findIndex(row => {
                 if (row.role !== 'user' || row.invokedAt == null) return false
                 if (row.mixedPeerBatch) return true
@@ -1613,18 +1655,20 @@ export async function forwardPeerReply(options: ForwardPeerReplyOptions): Promis
             // may still run it after a resume: only a stop after consumption ends the watch.
             endedPolls = consumed && (ended || !session.active) ? endedPolls + 1 : 0
             idlePolls = consumed && !session.thinking ? idlePolls + 1 : 0
-        } catch {
+            if (finished() && task.boundCaller && await rebind(jwt, task)) continue
+        } catch (error) {
+            if (error instanceof PingPeerError && error.code === 'ambiguous') throw error
             endedPolls = 0
             idlePolls = 0
         }
     }
-    const link = `[${name}](/sessions/${options.peerSessionId})`
+    const link = `[${name}](/sessions/${workerId})`
     const text = canceled
         ? `The task sent to peer ${link} was canceled before it ran.`
         : !finished()
         ? `Peer ${link} has not finished after ${REPLY_TIMEOUT_MS / 3_600_000}h; check it with inspect_peer.`
         : mixedBatch
-            ? `Peer ${link} received tasks from different callers in one batch. The shared answer was withheld.`
+            ? `Peer ${link} may have received tasks from different callers in one batch. The answer was withheld.`
         : latest
             ? `Reply from peer ${link}:\n\n${reply?.text ?? '(nothing before its next message)'}\n\n`
                 + `The peer then took ${laterPrompts} more message(s), a steer or a later task, before its turn ended. Its latest reply:\n\n${latest.text}`
@@ -1638,7 +1682,7 @@ export async function forwardPeerReply(options: ForwardPeerReplyOptions): Promis
             const jwt = await exchangeJwt(apiUrl, accessToken, http)
             // A busy caller gets the reply the way the Hub delivers the user's own follow-ups.
             // A retry queues: it also covers a Hub that predates `default`.
-            await sendMessage(apiUrl, jwt, options.callerSessionId, text, localId, http, attempt === 1 ? 'default' : 'queue')
+            await sendMessage(apiUrl, jwt, recipient, text, localId, http, attempt === 1 ? 'default' : 'queue')
             return
         } catch (error) {
             if (attempt >= SEND_ATTEMPTS) throw error

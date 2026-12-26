@@ -114,6 +114,53 @@ export class SessionReceiptStore {
         this.db = db
     }
 
+    /** Merges transfer both references before deleting the old row. Any
+     * reference still left at deletion belongs to the retiring instance.
+     * A later session may reuse its id, even in another namespace. */
+    initializeOwnership(): void {
+        this.db.exec(`
+            CREATE TEMP TRIGGER invalidate_deleted_session_receipts BEFORE DELETE ON main.sessions
+            BEGIN
+                UPDATE session_receipts SET state = 'failed'
+                WHERE (child_session_id = OLD.id OR parent_session_id = OLD.id)
+                  AND state IN ('pending','delivering','delivered');
+            END;
+            UPDATE session_receipts SET state = 'failed'
+            WHERE state IN ('pending','delivering','delivered') AND NOT EXISTS (
+                SELECT 1 FROM sessions p JOIN sessions c ON c.namespace = p.namespace
+                WHERE p.id = session_receipts.parent_session_id AND c.id = session_receipts.child_session_id
+            );
+        `)
+    }
+
+    /** A session id can be recycled between the task POST and the optional
+     * receipt POST. Keep an opaque instance key on the prompt. Its owner
+     * follows real merges and clears, and deletion revokes the key by FK. */
+    callerInstance(parentId: string): string {
+        const existing = prepareCached(this.db, 'SELECT id FROM peer_caller_instances WHERE session_id = ? LIMIT 1')
+            .get(parentId) as { id: string } | null
+        if (existing) return existing.id
+        const id = randomUUID()
+        prepareCached(this.db, 'INSERT INTO peer_caller_instances(id, session_id) VALUES (?, ?)').run(id, parentId)
+        return id
+    }
+
+    resolveCaller(instance: string): string | null {
+        const row = prepareCached(this.db, 'SELECT session_id FROM peer_caller_instances WHERE id = ?')
+            .get(instance) as { session_id: string } | null
+        return row?.session_id ?? null
+    }
+
+    /** Revalidate after async wake, translation and retry boundaries. */
+    canDeliver(id: string, parentId: string): boolean {
+        return !!prepareCached(this.db, `
+            SELECT 1 FROM session_receipts r
+            JOIN sessions p ON p.id = r.parent_session_id
+            JOIN sessions c ON c.id = r.child_session_id AND c.namespace = p.namespace
+            WHERE r.id = ? AND p.id = ? AND r.state IN ('pending','delivering','delivered')
+        `).get(id, parentId)
+    }
+
     private byId(id: string): DbReceiptRow | undefined {
         return prepareCached(this.db,
             `SELECT ${RECEIPT_COLUMNS} FROM session_receipts WHERE id = ?`
@@ -342,14 +389,63 @@ export class SessionReceiptStore {
         return result.changes
     }
 
+    recoverMovedTask(id: string, fromId: string, toId: string): boolean {
+        return prepareCached(this.db, `
+            UPDATE session_receipts SET child_session_id = ?
+            WHERE id = ? AND child_session_id = ? AND state = 'pending' AND outcome_json IS NULL
+        `).run(toId, id, fromId).changes === 1
+    }
+
+    /** Only tasks that will actually move on clear/abort change workers.
+     * Invoked tasks and their follow-ups still belong to the old transcript. */
+    moveQueuedTasks(fromId: string, toId: string): void {
+        prepareCached(this.db, `
+            UPDATE session_receipts SET child_session_id = ?
+            WHERE child_session_id = ? AND state = 'pending' AND outcome_json IS NULL
+              AND task_local_id IN (
+                SELECT local_id FROM messages WHERE session_id = ? AND invoked_at IS NULL
+              )
+        `).run(toId, fromId, fromId)
+    }
+
+    transferParent(fromId: string, toId: string): number {
+        prepareCached(this.db, 'UPDATE peer_caller_instances SET session_id = ? WHERE session_id = ?').run(toId, fromId)
+        return prepareCached(this.db,
+            'UPDATE session_receipts SET parent_session_id = ? WHERE parent_session_id = ?'
+        ).run(toId, fromId).changes
+    }
+
+    /** Desktop consolidation copies rows, whereas native merges move them.
+     * Rebind the physical ids used for settled steer/answer deduplication
+     * before deleting the source, preserving any shared delivery id. */
+    private rebindCopiedSteers(fromId: string, toId: string): void {
+        const rows = prepareCached(this.db, `
+            SELECT id, outcome_json FROM session_receipts
+            WHERE child_session_id = ? AND json_valid(outcome_json) AND instr(outcome_json, '"steerIds"') > 0
+        `).all(fromId) as { id: string; outcome_json: string }[]
+        if (!rows.length) return
+        const find = prepareCached(this.db, `
+            SELECT dst.id FROM messages src JOIN messages dst
+            ON dst.session_id = ? AND dst.local_id = src.local_id WHERE src.session_id = ? AND src.id = ?
+        `)
+        for (const row of rows) {
+            const data = JSON.parse(row.outcome_json) as { steerIds?: string[] }
+            if (!Array.isArray(data.steerIds) || !data.steerIds.every(id => typeof id === 'string')) continue
+            const mapped = data.steerIds.map(id =>
+                (find.get(toId, fromId, id) as { id: string } | null)?.id ?? id)
+            if (mapped.some((id, i) => id !== data.steerIds![i])) {
+                prepareCached(this.db, 'UPDATE session_receipts SET outcome_json = ? WHERE id = ?')
+                    .run(JSON.stringify({ ...data, steerIds: mapped }), row.id)
+            }
+        }
+    }
+
     /** A merged-away session's receipts follow it to the surviving row. */
     transfer(fromSessionId: string, toSessionId: string, parentTargetId = toSessionId): number {
+        this.rebindCopiedSteers(fromSessionId, toSessionId)
         const child = prepareCached(this.db,
             `UPDATE session_receipts SET child_session_id = ? WHERE child_session_id = ?`
         ).run(toSessionId, fromSessionId)
-        const parent = prepareCached(this.db,
-            `UPDATE session_receipts SET parent_session_id = ? WHERE parent_session_id = ?`
-        ).run(parentTargetId, fromSessionId)
-        return child.changes + parent.changes
+        return child.changes + this.transferParent(fromSessionId, parentTargetId)
     }
 }

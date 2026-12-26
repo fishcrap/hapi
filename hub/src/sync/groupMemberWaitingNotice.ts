@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { computePendingRequests, type AgentState, type PendingRequest } from '@hapi/protocol'
 import { stripTerminalControls } from '@hapi/protocol/peerDisplayTitle'
 import type { Store } from '../store'
@@ -11,10 +12,11 @@ import { clearInProgress, resolveMessageTargetChain } from '../store/messageTarg
  * The approval itself stays in the member's session — the leader only relays
  * which session the user needs to open and cannot answer the request.
  *
- * Deduplication needs no table: each notice is posted with a deterministic
- * `localId` (`hapi-member-waiting:<memberId>:<requestId>`), so looking that
+ * Each notice is posted with a deterministic
+ * `localId` (scoped to the request instance if an id is reused), so looking that
  * up in the leader's transcript prevents a second notice, across hub restarts
- * and leader session merges too. In this process a notice also counts as
+ * and leader session merges too. Deleting history preserves these keys
+ * against the member. In this process a notice also counts as
  * posted when its message is gone from the transcript, so one the user
  * cancelled from the queue is not posted again while the request stays pending.
  */
@@ -73,7 +75,7 @@ export type GroupMemberWaitingNoticeDeps = {
     getSessions: () => readonly MemberWaitingSessionView[]
     /** Resume the leader if inactive; false when that could not be done right now. */
     wake: (sessionId: string) => Promise<boolean>
-    sendMessage: (sessionId: string, payload: { text: string; localId: string }) => Promise<void>
+    sendMessage: (sessionId: string, payload: { text: string; localId: string; memberWaitingFor: string }) => Promise<void>
     delayMs?: number
     now?: () => number
     log?: (message: string, detail: Record<string, unknown>) => void
@@ -86,6 +88,7 @@ type EligibleNotice = {
     wakeId: string | null
     queued: boolean
     request: PendingRequest
+    memberWaitingFor: string
     localId: string
 }
 
@@ -94,8 +97,15 @@ function blockingRequests(session: MemberWaitingSessionView): PendingRequest[] {
         .filter(request => !request.nonBlocking)
 }
 
-function noticeKey(memberSessionId: string, requestId: string): string {
-    return `${memberSessionId}:${requestId}`
+// Runners can reuse request ids, even in the same session. Do not include
+// permission arguments or the mutable display fallback for missing createdAt.
+function noticeSubject(member: MemberWaitingSessionView, request: PendingRequest): string {
+    const raised = member.agentState?.requests?.[request.id]?.createdAt
+    return JSON.stringify([request.kind, request.tool, raised ?? null])
+}
+
+function noticeKey(member: MemberWaitingSessionView, request: PendingRequest, id = member.id): string {
+    return id + ':' + JSON.stringify([request.id, noticeSubject(member, request)])
 }
 
 export class GroupMemberWaitingNoticeService {
@@ -124,15 +134,18 @@ export class GroupMemberWaitingNoticeService {
         const session = this.deps.getSession(sessionId)
         const now = this.now()
         const prefix = `${sessionId}:`
-        if (!session || !session.active || !session.metadata?.groupLeaderId) {
+        if (!session || !session.metadata?.groupLeaderId) {
             this.pruneWithPrefix(prefix)
             return
         }
         const pending = blockingRequests(session)
         const liveKeys = new Set<string>()
         for (const req of pending) {
-            const key = noticeKey(session.id, req.id)
+            const key = noticeKey(session, req)
             liveKeys.add(key)
+            // A heartbeat gap does not end an outstanding request. Keep its
+            // cancellation and delivery state, but do not wake anyone.
+            if (!session.active) continue
             if (!this.firstSeenAt.has(key)) this.firstSeenAt.set(key, now)
             this.maybeDeliver(session, req, now)
         }
@@ -148,13 +161,13 @@ export class GroupMemberWaitingNoticeService {
         const now = this.now()
         const liveKeys = new Set<string>()
         for (const session of this.deps.getSessions()) {
-            if (!session.active) continue
             const leaderId = session.metadata?.groupLeaderId?.trim()
             if (!leaderId || leaderId === session.id) continue
             const pending = blockingRequests(session)
             for (const req of pending) {
-                const key = noticeKey(session.id, req.id)
+                const key = noticeKey(session, req)
                 liveKeys.add(key)
+                if (!session.active) continue
                 if (!this.firstSeenAt.has(key)) this.firstSeenAt.set(key, now)
                 this.maybeDeliver(session, req, now)
             }
@@ -209,15 +222,15 @@ export class GroupMemberWaitingNoticeService {
     }
 
     private maybeDeliver(member: MemberWaitingSessionView, request: PendingRequest, now: number): void {
-        const key = noticeKey(member.id, request.id)
+        const key = noticeKey(member, request)
         if (this.inFlight.has(key) || this.settled.has(key)) return
         const retryAt = this.retryAfter.get(key)
         if (retryAt !== undefined && now < retryAt) return
         if (now - this.waitingSince(member, request, key, now) < this.delayMs()) return
-        void this.deliver(member.id, request.id)
+        void this.deliver(member.id, request.id, key)
     }
 
-    private resolveEligible(memberSessionId: string, requestId: string): EligibleNotice | null {
+    private resolveEligible(memberSessionId: string, requestId: string, key: string): EligibleNotice | null {
         const member = this.deps.getSession(memberSessionId)
         if (!member || !member.active) return null
         const leaderId = member.metadata?.groupLeaderId?.trim()
@@ -230,26 +243,31 @@ export class GroupMemberWaitingNoticeService {
         const target = chain[chain.length - 1]!
         if (target.metadata?.lifecycleState === 'archived') return null
         const request = blockingRequests(member).find(item => item.id === requestId)
-        if (!request) return null
-        const localId = buildGroupMemberWaitingLocalId(member.id, request.id)
-        // A consumed notice stays behind on /clear. Only unconsumed messages
-        // move to the successor. Check both before trying to wake anything.
-        const key = noticeKey(member.id, request.id)
-        // Native resume may carry the same request into a new member id.
-        // Check its old keys too, including after a cold Hub restart.
+        if (!request || noticeKey(member, request) !== key) return null
+        const memberWaitingFor = noticeSubject(member, request)
+        // A member's request may have moved to another session id. Consumed
+        // notices stay in the old leader's history across /clear, but the
+        // unconsumed queue travels to the new one.
         const sources = this.deps.store.sessionRedirects.mergedSources(member.id, member.namespace)
         const identities = [member.id, ...sources]
-        const queuedBeforeMerge = identities.some(id => this.enqueued.has(noticeKey(id, request.id)))
-        const histories = new Set(chain.flatMap(row =>
-            this.deps.store.sessionRedirects.separateHistories(row.id, member.namespace)))
+        const queuedBeforeMerge = identities.some(id => this.enqueued.has(noticeKey(member, request, id)))
         let queued = false
+        let localId = buildGroupMemberWaitingLocalId(member.id, request.id)
         for (const id of identities) {
-            const noticeId = buildGroupMemberWaitingLocalId(id, request.id)
-            for (const historyId of histories) {
-                if (this.deps.store.messages.lookupQueuedMessage(historyId, noticeId).status === 'invoked') {
-                    this.settled.add(key)
-                    return null
+            const base = buildGroupMemberWaitingLocalId(id, request.id)
+            const previous = this.deps.store.messages.memberWaitingFor(member.namespace, base)
+            let noticeId = base
+            if (previous !== memberWaitingFor) {
+                const suffix = createHash('sha256').update(memberWaitingFor).digest('hex').slice(0, 16)
+                const instance = base + ':' + suffix
+                if (previous !== undefined || this.deps.store.messages.memberWaitingFor(member.namespace, instance) === memberWaitingFor) {
+                    noticeId = instance
                 }
+            }
+            if (id === member.id) localId = noticeId
+            if (this.deps.store.messages.hasConsumedSystemMessage(member.namespace, noticeId)) {
+                this.settled.add(key)
+                return null
             }
             for (const row of chain) {
                 const { status } = this.deps.store.messages.lookupQueuedMessage(row.id, noticeId)
@@ -270,7 +288,7 @@ export class GroupMemberWaitingNoticeService {
         const running = chain.some(row => row.active && !row.metadata?.supersededBySessionId)
         if (!running && chain.some(clearInProgress)) return null
         if (queued && running) return null
-        return { member, leader, wakeId: running ? null : target.id, request, localId, queued }
+        return { member, leader, wakeId: running ? null : target.id, request, memberWaitingFor, localId, queued }
     }
 
     private recordBackoff(key: string, reason: string, memberSessionId: string, requestId: string): void {
@@ -286,12 +304,11 @@ export class GroupMemberWaitingNoticeService {
         })
     }
 
-    private async deliver(memberSessionId: string, requestId: string): Promise<void> {
-        const key = noticeKey(memberSessionId, requestId)
+    private async deliver(memberSessionId: string, requestId: string, key: string): Promise<void> {
         if (this.disposed || this.inFlight.has(key)) return
         this.inFlight.add(key)
         try {
-            const initial = this.resolveEligible(memberSessionId, requestId)
+            const initial = this.resolveEligible(memberSessionId, requestId, key)
             if (!initial) return
             if (initial.wakeId) {
                 const woke = await this.deps.wake(initial.wakeId)
@@ -309,7 +326,7 @@ export class GroupMemberWaitingNoticeService {
             // Re-check after any await: the user may have answered the request meanwhile, the member may have
             // gone away, or the leader may have been replaced.
             if (this.disposed) return
-            const live = initial.wakeId ? this.resolveEligible(memberSessionId, requestId) : initial
+            const live = initial.wakeId ? this.resolveEligible(memberSessionId, requestId, key) : initial
             if (!live || live.queued || (live.wakeId && live.wakeId !== initial.wakeId)) return
             const memberName = live.member.metadata?.name?.trim() || live.member.id.slice(0, 8)
             const text = formatGroupMemberWaitingMessage({
@@ -317,7 +334,7 @@ export class GroupMemberWaitingNoticeService {
                 memberName,
                 request: live.request
             })
-            await this.deps.sendMessage(live.leader.id, { text, localId: live.localId })
+            await this.deps.sendMessage(live.leader.id, { text, localId: live.localId, memberWaitingFor: live.memberWaitingFor })
             this.enqueued.add(key)
             this.retryAfter.delete(key)
             this.failures.delete(key)
@@ -334,7 +351,7 @@ export class GroupMemberWaitingNoticeService {
      */
     private deferOrFail(key: string, reason: string, memberSessionId: string, requestId: string): void {
         const member = this.deps.getSession(memberSessionId)
-        if (member?.agentState?.requests && requestId in member.agentState.requests) {
+        if (member && blockingRequests(member).some(request => noticeKey(member, request) === key)) {
             this.recordBackoff(key, reason, memberSessionId, requestId)
         } else {
             this.forgetKey(key)

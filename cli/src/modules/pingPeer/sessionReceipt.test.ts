@@ -28,6 +28,14 @@ describe('registerSessionReceipt', () => {
         expect(http.post).not.toHaveBeenCalled()
     })
 
+    it('keeps the Hub refusal code even when the response includes a human-readable error', async () => {
+        const http = createHttpMock(url => url.endsWith('/api/auth')
+            ? { status: 200, data: { token: 'jwt' } }
+            : { status: 409, data: { code: 'parent_mismatch', error: 'owner changed' } })
+        await expect(registerSessionReceipt('child-1', { ...options, http: http as never }))
+            .rejects.toMatchObject({ code: 'rejected', httpStatus: 409, hubCode: 'parent_mismatch' })
+    })
+
     it('posts a turn_end receipt for the delivered message into the session the reply goes to', async () => {
         const http = createHttpMock((url, body) => {
             if (url.endsWith('/api/auth')) return { status: 200, data: { token: 'jwt' } }

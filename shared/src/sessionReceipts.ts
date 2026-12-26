@@ -111,7 +111,7 @@ export function formatSessionReceiptMessage(options: {
         }
         case 'no-reply':
             if (options.outcome.reason === 'mixed-batch') {
-                return `[hapi receipt] Worker ${link} received tasks from different callers in one batch. The shared answer was withheld. Check the worker with inspect_peer.`
+                return `[hapi receipt] Worker ${link} may have received tasks from different callers in one batch. The answer was withheld. Check the worker with inspect_peer.`
             }
             return `[hapi receipt] Worker ${link} stopped without replying. Check it with inspect_peer.`
         case 'canceled':

@@ -2,7 +2,9 @@ import { appendFileSync, existsSync, mkdirSync } from 'node:fs'
 import { spawn, spawnSync } from 'node:child_process'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
 import { homedir } from 'node:os'
-import { AGENT_MESSAGE_PAYLOAD_TYPE } from '@hapi/protocol'
+import { isDeepStrictEqual } from 'node:util'
+import { AGENT_MESSAGE_PAYLOAD_TYPE, PEER_MESSAGE_LOCAL_ID_PREFIX, SESSION_RECEIPT_MESSAGE_LOCAL_ID_PREFIX } from '@hapi/protocol'
+import { isGroupMemberWaitingLocalId } from '../../sync/groupMemberWaitingNotice'
 import type { Store, StoredMessage } from '../../store'
 import { truncateOversizedMessageContent } from '../../store/contentCodec'
 import type { SyncEngine } from '../../sync/syncEngine'
@@ -796,7 +798,7 @@ export function emitImportedMessageEvents(
                 receivedAt: message.receivedAt,
                 invokedAt: message.invokedAt
             }
-        })
+        }, { historical: true })
     }
 }
 
@@ -808,6 +810,61 @@ async function mergeSingleDuplicateCodexSessionGroup(options: {
 }): Promise<CodexDuplicateSessionGroup> {
     const engine = options.getSyncEngine?.() ?? null
     const uniqueSessions = Array.from(new Map(options.group.sessions.map((session) => [session.sessionId, session])).values())
+    // Identical text is common across independent peer tasks. Dropping a
+    // watched row disconnects its receipt; renaming it on collision can
+    // attach that receipt to another caller. Validate before copying any rows.
+    const watched = new Set(uniqueSessions.flatMap(candidate =>
+        options.store.sessionReceipts.listPendingForChild(candidate.sessionId).map(receipt => receipt.taskLocalId)))
+    const peerRows = new Map<string, StoredMessage>()
+    function comparisonKey(message: StoredMessage): string {
+        const id = message.localId
+        if (!id || (!watched.has(id) && !id.startsWith(PEER_MESSAGE_LOCAL_ID_PREFIX)
+            && !id.startsWith(SESSION_RECEIPT_MESSAGE_LOCAL_ID_PREFIX) && !isGroupMemberWaitingLocalId(id))) {
+            return getComparableStoredMessageKey(message)
+        }
+        const previous = peerRows.get(id)
+        if (previous && (!isDeepStrictEqual(previous.content, message.content)
+            || (previous.invokedAt == null) !== (message.invokedAt == null)
+            || previous.deliveryState !== message.deliveryState || previous.scheduledAt !== message.scheduledAt)) {
+            throw new Error('Cannot merge conflicting peer messages with the same local id')
+        }
+        peerRows.set(id, message)
+        return 'peer:' + id
+    }
+    const desktopPrefix = 'codex-desktop:' + options.group.codexSessionId + ':'
+    const nativePrefix = 'codex:' + options.group.codexSessionId + ':user:'
+    const mirrors = new Map<string, { copy: StoredMessage; occurrence: number; desktop: boolean }[]>()
+    const peerWindows = new Map<string, { prompt: StoredMessage; occurrence: number; until: number }[]>()
+    let firstPeerAt = Number.POSITIVE_INFINITY
+    function indexTurns(messages: StoredMessage[]) {
+        const comparableKeys = messages.map(comparisonKey)
+        // Desktop import assigns one import time to all rows. Its order
+        // comes from the transcript, never from live delivery timestamps.
+        const occurrences = new Map<string, number>()
+        const ordered = messages.map((row, i) => ({ row, i })).filter(({ row }) => row.invokedAt !== null)
+            .sort((a, b) => a.row.invokedAt! - b.row.invokedAt! || a.row.seq - b.row.seq)
+        for (const [index, { row }] of ordered.entries()) {
+            const content = asRecord(row.content)
+            if (content?.role !== 'user') continue
+            const meta = asRecord(content.meta)
+            if (meta?.isTranscriptEcho === true) continue
+            const body = getComparableStoredMessageKey(row)
+            const occurrence = occurrences.get(body) ?? 0
+            occurrences.set(body, occurrence + 1)
+            const desktop = row.localId?.startsWith(desktopPrefix) === true
+            if (row.localId && peerRows.has(row.localId)) {
+                firstPeerAt = Math.min(firstPeerAt, row.invokedAt!)
+                const windows = peerWindows.get(body) ?? []
+                windows.push({ prompt: row, occurrence, until: ordered[index + 1]?.row.invokedAt ?? row.invokedAt! })
+                peerWindows.set(body, windows)
+            } else if (meta?.sentFrom === 'cli' && (desktop || row.localId?.startsWith(nativePrefix))) {
+                const imports = mirrors.get(body) ?? []
+                imports.push({ copy: row, occurrence, desktop })
+                mirrors.set(body, imports)
+            }
+        }
+        return { ordered, comparableKeys }
+    }
     const sessionStates = uniqueSessions
         .map((candidate) => ({
             ...candidate,
@@ -815,7 +872,7 @@ async function mergeSingleDuplicateCodexSessionGroup(options: {
         }))
         .map((candidate) => ({
             ...candidate,
-            comparableKeys: candidate.storedMessages.map((message) => getComparableStoredMessageKey(message))
+            ...indexTurns(candidate.storedMessages)
         }))
         .sort((a, b) => {
             if (b.comparableKeys.length !== a.comparableKeys.length) {
@@ -834,6 +891,76 @@ async function mergeSingleDuplicateCodexSessionGroup(options: {
     const canonical = sessionStates[0]
     if (!canonical) {
         throw new Error(`No duplicate Hapi session found for Codex thread: ${options.group.codexSessionId}`)
+    }
+
+    // One original can appear once per native projection. Repeated text
+    // after that is a real input boundary. A Desktop row has a positional
+    // id but no event time, whereas a live mirror has a narrow time window.
+    const echoes = new Map<string, StoredMessage>()
+    for (const [body, copies] of mirrors) {
+        const windows = peerWindows.get(body)
+        if (!windows) continue
+        const used = new Set<string>()
+        for (const { copy, occurrence, desktop } of copies) {
+            const matches = windows.filter(({ prompt, until, occurrence: n }) => prompt.sessionId !== copy.sessionId
+                && (desktop ? n === occurrence : prompt.invokedAt! <= copy.invokedAt! && copy.invokedAt! <= until))
+            if (matches.length !== 1) continue
+            const prompt = matches[0]!.prompt
+            const key = JSON.stringify([copy.sessionId, prompt.localId])
+            if (used.has(key)) continue
+            used.add(key)
+            echoes.set(copy.id, prompt)
+        }
+    }
+
+    // A real Desktop import has no per-item timestamps. Track the output
+    // following each matched prompt in native order so it cannot drift
+    // across another caller's live ACK at merge time.
+    const desktopTurns: Array<{ sessionId: string; prompt: StoredMessage; ids: string[] }> = []
+    // Preserve the ordinary history prefix deduplication. Only switch to
+    // per-turn keys when a watched input or a later live input occurs.
+    if (peerRows.size) {
+        for (const { ordered, comparableKeys, storedMessages } of sessionStates) {
+            let anchor: string | null = null
+            let desktopTurn: typeof desktopTurns[number] | undefined
+            let position = 0
+            for (const { row, i } of ordered) {
+                const content = asRecord(row.content)
+                if (content?.role === 'user') {
+                    desktopTurn = undefined
+                    if (asRecord(content.meta)?.isTranscriptEcho === true) continue
+                    const prompt = echoes.get(row.id) ?? row
+                    if (prompt !== row && row.localId?.startsWith(desktopPrefix)) {
+                        desktopTurn = { sessionId: row.sessionId, prompt, ids: [row.localId] }
+                        desktopTurns.push(desktopTurn)
+                    }
+                    if (!anchor && !peerRows.has(prompt.localId ?? '')
+                        && (row.invokedAt! < firstPeerAt || row.localId?.startsWith(desktopPrefix))) continue
+                    anchor = prompt.localId && peerRows.has(prompt.localId)
+                        ? 'peer:' + prompt.localId
+                        : JSON.stringify(['input', prompt.localId ?? prompt.id, prompt.invokedAt, comparableKeys[i]])
+                    if (prompt === row) comparableKeys[i] = anchor
+                    position = 0
+                } else if (anchor) {
+                    if (desktopTurn && row.localId?.startsWith(desktopPrefix)) desktopTurn.ids.push(row.localId)
+                    // A live response carries a native turn_id that its
+                    // Desktop copy lacks. The matched prompt and occurrence
+                    // already identify the turn, so do not count it twice.
+                    const body = asRecord(content?.content)
+                    const data = asRecord(body?.data)
+                    const key = body?.type === AGENT_MESSAGE_PAYLOAD_TYPE && data?.type === 'message'
+                        && typeof data.message === 'string'
+                        ? ['message', normalizeComparableText(data.message)] : comparableKeys[i]
+                    comparableKeys[i] = JSON.stringify(['turn', anchor, position++, key])
+                }
+            }
+            // A queued human prompt is a distinct pending action, too.
+            for (const [i, row] of storedMessages.entries()) {
+                if (row.invokedAt === null && asRecord(row.content)?.role === 'user' && !peerRows.has(row.localId ?? '')) {
+                    comparableKeys[i] = JSON.stringify(['queued', row.localId ?? row.id, comparableKeys[i]])
+                }
+            }
+        }
     }
 
     const knownKeys = new Set(canonical.comparableKeys)
@@ -876,55 +1003,72 @@ async function mergeSingleDuplicateCodexSessionGroup(options: {
         : null
 
     for (const source of sessionStates.slice(1)) {
-        // Check before touching the source: copies and job transfers are not rolled back.
-        engine?.assertSessionDeletable(source.sessionId)
         const appendedMessages: StoredMessage[] = []
-        latestActivity = Math.max(latestActivity, source.updatedAt)
-        for (const message of source.storedMessages) {
-            const comparableKey = getComparableStoredMessageKey(message)
-            if (knownKeys.has(comparableKey)) {
-                continue
+        let reordered = false
+        const copyHistory = () => {
+            for (const [id, owner] of echoes) {
+                if (owner.sessionId === source.sessionId) {
+                    options.store.messages.markTranscriptEcho(canonical.sessionId, id)
+                    reordered = true
+                }
             }
+            latestActivity = Math.max(latestActivity, source.updatedAt)
+            for (const [index, message] of source.storedMessages.entries()) {
+                const comparableKey = source.comparableKeys[index]!
+                if (echoes.has(message.id)) continue
+                if (knownKeys.has(comparableKey)) {
+                    continue
+                }
 
-            const copied = options.store.messages.copyMessageToSession(canonical.sessionId, {
-                content: message.content,
-                createdAt: message.createdAt,
-                localId: message.localId,
-                invokedAt: message.invokedAt,
-                scheduledAt: message.scheduledAt,
-                // Arrival and delivery disposition belong to the original
-                // event, independent of the row-survival rules above: a
-                // LATER re-derivation (a rewind, a restart backfill) still
-                // reads this session's own merged transcript and needs its
-                // real hub-arrival time, not a copy-time restamp (#1717).
-                receivedAt: message.receivedAt,
-                agentDelivered: message.agentDelivered
-            })
-            knownKeys.add(comparableKey)
-            appendedMessages.push(copied)
-            latestActivity = Math.max(latestActivity, copied.invokedAt ?? copied.createdAt)
+                const copied = options.store.messages.copyMessageToSession(canonical.sessionId, {
+                    content: message.content,
+                    createdAt: message.createdAt,
+                    localId: message.localId,
+                    invokedAt: message.invokedAt,
+                    scheduledAt: message.scheduledAt,
+                    deliveryState: message.deliveryState,
+                    // Arrival and delivery disposition belong to the original
+                    // event, independent of the row-survival rules above: a
+                    // LATER re-derivation (a rewind, a restart backfill) still
+                    // reads this session's own merged transcript and needs its
+                    // real hub-arrival time, not a copy-time restamp (#1717).
+                    receivedAt: message.receivedAt,
+                    agentDelivered: message.agentDelivered
+                })
+                knownKeys.add(comparableKey)
+                appendedMessages.push(copied)
+                latestActivity = Math.max(latestActivity, copied.invokedAt ?? copied.createdAt)
+            }
+            for (const turn of desktopTurns) {
+                if (turn.sessionId !== source.sessionId && turn.prompt.sessionId !== source.sessionId) continue
+                if (options.store.messages.positionRecoveredTurn(canonical.sessionId, turn.prompt.localId!, turn.ids, 'desktop')) {
+                    reordered = true
+                }
+            }
         }
 
-        // Transfer outliving jobs before CASCADE delete (store refuses running jobs).
-        // Without SyncEngine we cannot persist jobsAcceptedFromSessionIds / key remaps,
-        // so refuse rather than orphan a supervisor still holding the source session id.
+        // The cache checks both sessions, then runs this synchronous copy,
+        // job transfer, receipt handoff and retirement in one transaction.
         if (engine) {
-            engine.transferAttachedJobs(source.sessionId, canonical.sessionId, options.namespace)
-            await engine.deleteSession(source.sessionId)
+            await engine.deleteSession(source.sessionId, { mergedInto: canonical.sessionId, copyHistory })
         } else {
-            const deleted = options.store.sessions.deleteSession(source.sessionId, options.namespace)
-            if (!deleted) {
-                throw new Error(`Failed to delete duplicate Hapi session: ${source.sessionId}`)
-            }
+            options.store.runInTransaction(() => {
+                copyHistory()
+                options.store.retireSession(source.sessionId, options.namespace, { mergedInto: canonical.sessionId })
+            })
         }
         removedSessionIds.push(source.sessionId)
 
         // Publish per source: a later refusal must not hide what is already committed.
         if (appendedMessages.length > 0) {
-            emitImportedMessageEvents(engine, canonical.sessionId, appendedMessages)
+            const published = reordered
+                ? appendedMessages.map(row => options.store.messages.getMessageById(canonical.sessionId, row.id)!)
+                : appendedMessages
+            emitImportedMessageEvents(engine, canonical.sessionId, published)
         }
 
         if (engine) {
+            if (reordered) engine.handleRealtimeEvent({ type: 'messages-invalidated', sessionId: canonical.sessionId })
             engine.recordSessionActivity(canonical.sessionId, latestActivity)
             // 即使这次只是删除重复分身、没有新增消息，也主动刷新 canonical 会话，确保左侧列表立刻收敛到合并后的状态。
             engine.handleRealtimeEvent({

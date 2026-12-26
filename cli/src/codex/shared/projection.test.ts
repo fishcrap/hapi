@@ -140,6 +140,48 @@ describe('shared history projection', () => {
         ]);
     });
 
+    it.each([true, false])('persists a previous turn before acknowledging an empty peer turn (batch: %s)', async batch => {
+        const order: string[] = [];
+        const session = { getMetadata: () => ({}), updateMetadata: vi.fn() } as unknown as ApiSessionClient;
+        const projection = new SharedCodexProjection(session, 'thread', async (id, input) => {
+            order.push('ack:' + id);
+            return batch ? [{ id: 'ping-peer-' + id, input }] : undefined;
+        }, undefined, undefined, undefined, () => batch);
+        const prompt = (clientId: string) => ({
+            type: 'userMessage', id: 'u-' + clientId, clientId, content: [{ type: 'text', text: 'test' }]
+        });
+        const first = batch ? 'a' : 'ping-peer-a';
+        const second = batch ? 'b' : 'ping-peer-b';
+        const snapshot = { turns: [
+            { id: 'turn-1', status: 'completed', items: [prompt(first), { id: 'r', type: 'agentMessage', text: 'private' }] },
+            { id: 'turn-2', status: 'completed', items: [prompt(second)] }
+        ] };
+        await projection.history(snapshot, async rows => {
+            for (const row of rows) {
+                if (row.role === 'agent') expect(row.inputLocalId).toBe('ping-peer-a');
+                order.push('append:' + row.localId);
+            }
+        });
+        const answer = order.indexOf('append:codex:thread:turn-1:r:agent_message');
+        expect(answer).toBeGreaterThan(order.indexOf('ack:' + first));
+        expect(order.indexOf('ack:' + second)).toBeGreaterThan(answer);
+    });
+
+    it('does not acknowledge the next caller when replay of the first answer fails', async () => {
+        const accepted: string[] = [];
+        const session = { getMetadata: () => ({}), updateMetadata: vi.fn() } as unknown as ApiSessionClient;
+        const projection = new SharedCodexProjection(session, 'thread', async id => { accepted.push(id); });
+        const turns = ['a', 'b'].map(id => ({ id, status: 'completed', items: [
+            { id: 'u-' + id, clientId: 'ping-peer-' + id, type: 'userMessage', content: [{ type: 'text', text: id }] },
+            { id: 'r-' + id, type: 'agentMessage', text: id }
+        ] }));
+        await expect(projection.history({ turns }, async () => { throw new Error('offline'); })).rejects.toThrow('offline');
+        expect(accepted).not.toContain('ping-peer-b');
+        expect(projection.turnFor('ping-peer-a')).toBeUndefined();
+        await projection.history({ turns }, async () => {});
+        expect(accepted).toContain('ping-peer-b');
+    });
+
     it('retains stable replay IDs across failure and writes fork metadata once after recovery', async () => {
         let metadata: Record<string, unknown> = {};
         const update = vi.fn((fn: (value: Record<string, unknown>) => Record<string, unknown>) => { metadata = fn(metadata); });
@@ -184,6 +226,23 @@ describe('shared history projection', () => {
         expect(user.mock.calls).toEqual([['A', undefined, 'original-A'], ['B', undefined, 'original-B']]);
         expect(metadata.conversationHistoryTurns).toEqual({ 'original-A': 'turn', 'original-B': 'turn' });
         expect(metadata.conversationHistoryPoints).toEqual({ 'original-A': true });
+    });
+
+    it('replays the complete peer ACK once before mirroring individual rows, including a detached steer', async () => {
+        const user = vi.fn();
+        const session = { getMetadata: () => ({}), updateMetadata: vi.fn(), sendUserMessage: user } as unknown as ApiSessionClient;
+        const members = ['ping-peer-a', 'ping-peer-b'].map(id => ({ id, input: [{ type: 'text', text: id }] }));
+        const projection = new SharedCodexProjection(session, 'thread', async id => id === 'native-batch'
+            ? members : [{ id, input: [{ type: 'text', text: 'correction' }], steered: true }]);
+        for (const clientId of ['native-batch', 'ping-peer-steer']) {
+            await projection.notification('item/started', { threadId: 'thread', turnId: 'turn',
+                item: { id: clientId, type: 'userMessage', clientId, content: [] } });
+        }
+        expect(user.mock.calls).toEqual([
+            ['ping-peer-a', undefined, 'ping-peer-a', { localIds: ['ping-peer-a', 'ping-peer-b'] }],
+            ['ping-peer-b', undefined, 'ping-peer-b', { localIds: [] }],
+            ['correction', undefined, 'ping-peer-steer', { localIds: ['ping-peer-steer'], steered: true }]
+        ]);
     });
 
     it('does not echo or create history points for an unproven batch version', async () => {

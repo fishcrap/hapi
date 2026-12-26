@@ -80,6 +80,15 @@ describe('settlePeerReply', () => {
         expect(r.note).toBe('; the hub would not take the receipt (register reply receipt failed: not allowed), so the reply will NOT be posted back — check the peer later with inspect_peer')
     })
 
+    it.each(['parent_mismatch', 'ambiguous_task', 'task_not_found', 'parent_not_found'])(
+        'does not start a local watcher after %s', async code => {
+            const error = new SessionReceiptError('rejected', 'refused', code.endsWith('not_found') ? 404 : 409, code)
+            const h = harness({ flavorSupported: true, registerReceipt: async () => { throw error } })
+            expect(await settlePeerReply(h.base)).toMatchObject({ mode: 'unavailable', forwarded: false })
+            expect(h.forward).not.toHaveBeenCalled()
+        }
+    )
+
     it('explains instead of watching when the hub refused and the caller cannot keep a watch (shell)', async () => {
         const register = vi.fn(async () => { throw refused(404) })
         const h = harness({ onHubRefusal: 'report', registerReceipt: register })

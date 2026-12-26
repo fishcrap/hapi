@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, mock } from 'bun:test'
 import { AGENT_MESSAGE_PAYLOAD_TYPE } from '@hapi/protocol'
 import { Store, type StoredSession } from '../../../store'
 import type { SyncEvent } from '../../../sync/syncEngine'
+import { computeSessionReceiptOutcome } from '../../../sync/sessionReceiptService'
 import type { CliSocketWithData } from '../../socketTypes'
 import { registerSessionHandlers } from './sessionHandlers'
 
@@ -26,6 +27,35 @@ class FakeSocket {
         this.handlers.get(event)?.(data, ack)
     }
 }
+
+it.each([true, false])('keeps a legacy Codex echo from proving a single peer submission (lost batch ACK: %s)', lost => {
+    const store = new Store(':memory:')
+    const session = store.sessions.getOrCreateSession('legacy-codex', { flavor: 'codex' }, null, 'default')
+    const socket = new FakeSocket()
+    registerSessionHandlers(socket as unknown as CliSocketWithData, {
+        store, resolveSessionAccess: () => ({ ok: true, value: session }), emitAccessError() {}
+    })
+    const ids = ['ping-peer-a', 'ping-peer-b']
+    const sid = session.id
+    for (const localId of ids) {
+        store.messages.addMessage(sid, {
+            role: 'user', content: { type: 'text', text: localId }, meta: { peerCallerSessionId: 'leader' }
+        }, localId)
+    }
+    if (!lost) socket.trigger('messages-consumed', { sid, localIds: ids })
+    for (const localId of ids) {
+        socket.trigger('message', { sid, localId, message: {
+            role: 'user', content: { type: 'text', text: localId }, meta: { sentFrom: 'cli' }
+        } })
+        socket.trigger('messages-consumed', { sid, localIds: [localId] })
+        const lookup = store.messages.lookupQueuedMessage(sid, localId)
+        if (lookup.status !== 'invoked') throw new Error('Expected invoked message')
+        const meta = (lookup.message.content as { meta: Record<string, unknown> }).meta
+        expect(meta.hapiUnconfirmedPeerEcho === true).toBe(lost)
+        expect(meta.peerCallerSessionId).toBe('leader')
+    }
+    store.close()
+})
 
 it('does not rebroadcast stored messages and retains repeated consumption acknowledgements', () => {
     const store = new Store(':memory:')
@@ -327,6 +357,45 @@ describe('blocked chrome through the real socket-to-ingestion path (#1717)', () 
         consume('prompt-1', false)
         expect(engine.getSession(session.id)?.activeTurnStartedAt).toBeNumber()
     })
+})
+
+it.each([false, true])('recovers missing output before a buffered peer ACK (tied times: %s)', tied => {
+    const store = new Store(':memory:')
+    try {
+        const session = store.sessions.getOrCreateSession('buffered-ack', { flavor: 'codex' }, null, 'default')
+        const sid = session.id
+        const socket = new FakeSocket()
+        const events: SyncEvent[] = []
+        registerSessionHandlers(socket as unknown as CliSocketWithData, {
+            store, resolveSessionAccess: () => ({ ok: true, value: session }), emitAccessError() {},
+            onWebappEvent: event => events.push(event)
+        })
+        const left = 'ping-peer-A'
+        const right = 'ping-peer-B'
+        for (const id of [left, right]) {
+            store.messages.addMessage(sid, {
+                role: 'user', content: { type: 'text', text: id }, meta: { peerCallerSessionId: id }
+            }, id, null, 100)
+        }
+        store.recordMessagesConsumed(sid, [left], 200, 'default')
+        store.messages.addMessage(sid, { role: 'agent', content: { type: 'text', text: 'progress' } }, undefined, null, 210)
+        store.recordMessagesConsumed(sid, [right], tied ? 210 : 220, 'default')
+        const append = mock(() => {})
+        const item = (id: string) => ({
+            localId: 'codex:thread:turn-A:' + id, inputLocalId: left,
+            message: { role: 'agent', content: { type: 'codex', data: { turn_id: 'turn-A', type: 'message', message: id } },
+                meta: { sentFrom: 'cli' } }
+        })
+        for (const reply of ['middle', 'final', 'final']) {
+            socket.trigger('codex-history:append', { sid, messages: [item(reply)] }, append)
+            expect(append).toHaveBeenLastCalledWith({ ok: true })
+        }
+        const outcome = (taskLocalId: string) => computeSessionReceiptOutcome(store, { childSessionId: sid, taskLocalId, childActive: true })
+        expect(outcome(left)).toEqual({ type: 'replied', text: 'final' })
+        expect(outcome(right)).toEqual({ type: 'no-reply' })
+        expect(events.filter(event => event.type === 'messages-invalidated')).toHaveLength(2)
+        expect(store.messages.countMessages(sid)).toBe(5)
+    } finally { store.close() }
 })
 
 it('looks up only durable history and acknowledges new or still-unconsumed messages after persistence', () => {

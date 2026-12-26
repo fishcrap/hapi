@@ -24,8 +24,8 @@ export class SessionRedirectStore {
         namespace: string,
         options: { now?: number; messageTargetId?: string } = {}
     ): void {
-        if (oldId === newId) return
         const { now = Date.now(), messageTargetId = newId } = options
+        if (oldId === newId && messageTargetId === oldId) return
         this.db.transaction(() => {
             // A completed /clear can give the conversation and its old native
             // transcript different owners. Compress each path independently:
@@ -82,20 +82,10 @@ export class SessionRedirectStore {
         const row = this.db.prepare(`
             SELECT COALESCE(message_target_id, new_id) AS target FROM session_redirects
             WHERE old_id = ? AND namespace = ?
+              AND COALESCE(message_target_id, new_id) != old_id
               AND NOT EXISTS (SELECT 1 FROM sessions WHERE id = ?)
         `).get(sessionId, namespace, sessionId) as { target: string } | null
         return row?.target ?? null
-    }
-
-    /** Consumed messages stay with the old native history across /clear. */
-    separateHistories(sessionId: string, namespace: string): string[] {
-        const rows = this.db.prepare(`
-            SELECT DISTINCT r.new_id FROM session_redirects r
-            JOIN sessions s ON s.id = r.new_id AND s.namespace = r.namespace
-            WHERE r.namespace = ? AND r.message_target_id = ? AND r.new_id != r.message_target_id
-              AND NOT EXISTS (SELECT 1 FROM sessions WHERE id = r.old_id)
-        `).all(namespace, sessionId) as Array<{ new_id: string }>
-        return rows.map(row => row.new_id)
     }
 
     /** Existing rows win over historical redirects when an id is reused. */
@@ -108,10 +98,28 @@ export class SessionRedirectStore {
         return rows.map(row => row.old_id)
     }
 
-    /** Drop redirects that lead to `sessionId` (used when that session is deleted for good). */
-    deleteTargeting(sessionId: string, namespace: string): void {
-        this.db.prepare(
-            'DELETE FROM session_redirects WHERE new_id = ? AND namespace = ?'
-        ).run(sessionId, namespace)
+    /**
+     * Delete only the endpoint that actually disappeared. A pointer to
+     * its own key means no redirect on that axis (new_id is NOT NULL).
+     * In particular, deleting a native history must never move a surviving
+     * /clear conversation back to that history, or drop its redirect.
+     */
+    deleteTargeting(sessionId: string, namespace: string, successor?: string): void {
+        this.db.transaction(() => {
+            if (successor) this.record(sessionId, sessionId, namespace, { messageTargetId: successor })
+            this.db.prepare(`
+                DELETE FROM session_redirects
+                WHERE namespace = ? AND new_id = ? AND COALESCE(message_target_id, new_id) = ?
+            `).run(namespace, sessionId, sessionId)
+            this.db.prepare(`
+                UPDATE session_redirects SET new_id = old_id WHERE namespace = ? AND new_id = ?
+            `).run(namespace, sessionId)
+            this.db.prepare(`
+                UPDATE session_redirects SET message_target_id = old_id WHERE namespace = ? AND message_target_id = ?
+            `).run(namespace, sessionId)
+            this.db.prepare(`
+                DELETE FROM session_redirects WHERE namespace = ? AND new_id = old_id AND message_target_id = old_id
+            `).run(namespace)
+        })()
     }
 }

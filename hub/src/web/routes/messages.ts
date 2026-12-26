@@ -1,4 +1,5 @@
 import { Hono } from 'hono'
+import { MessageSessionChangedError, PeerTaskConflictError } from '../../store/messages'
 import { MessagesQuerySchema, QueuedStateRequestSchema, SendMessageRequestSchema } from '@hapi/protocol'
 import type { SyncEngine } from '../../sync/syncEngine'
 import type { WebAppEnv } from '../middleware/auth'
@@ -173,13 +174,13 @@ export function createMessagesRoutes(getSyncEngine: () => SyncEngine | null): Ho
             return engine
         }
 
+        const body = await c.req.json().catch(() => null)
         const sessionResult = requireSessionFromParam(c, engine, { requireActive: true })
         if (sessionResult instanceof Response) {
             return sessionResult
         }
         const sessionId = sessionResult.sessionId
 
-        const body = await c.req.json().catch(() => null)
         const parsed = SendMessageRequestSchema.safeParse(body)
         if (!parsed.success) {
             return c.json({ error: 'Invalid body', issues: parsed.error.flatten() }, 400)
@@ -201,15 +202,21 @@ export function createMessagesRoutes(getSyncEngine: () => SyncEngine | null): Ho
             if (!caller.ok) return c.json({ error: 'Peer caller not found' }, 404)
             peerCallerSessionId = caller.sessionId
         }
-        await engine.sendMessage(sessionId, {
-            text: parsed.data.text,
-            ...(peerCallerSessionId ? { peerCallerSessionId } : {}),
-            localId: parsed.data.localId,
-            attachments: parsed.data.attachments,
-            sentFrom: 'webapp',
-            scheduledAt: parsed.data.scheduledAt,
-            deliveryMode: parsed.data.deliveryMode
-        })
+        try {
+            await engine.sendMessage(sessionId, {
+                text: parsed.data.text,
+                ...(peerCallerSessionId ? { peerCallerSessionId } : {}),
+                localId: parsed.data.localId,
+                attachments: parsed.data.attachments,
+                sentFrom: 'webapp',
+                scheduledAt: parsed.data.scheduledAt,
+                deliveryMode: parsed.data.deliveryMode
+            })
+        } catch (error) {
+            if (error instanceof MessageSessionChangedError) return c.json({ error: error.message, code: 'session_changed' }, 409)
+            if (error instanceof PeerTaskConflictError) return c.json({ error: error.message, code: 'peer_task_conflict' }, 409)
+            throw error
+        }
         return c.json({ ok: true })
     })
 

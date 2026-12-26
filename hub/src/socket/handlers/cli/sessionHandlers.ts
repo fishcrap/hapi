@@ -1,5 +1,5 @@
 import type { ClientToServerEvents } from '@hapi/protocol'
-import { CODEX_HISTORY_APPEND_LIMIT, CODEX_HISTORY_LOOKUP_LIMIT, CodexHistoryMessageSchema } from '@hapi/protocol'
+import { isObject, PEER_MESSAGE_LOCAL_ID_PREFIX, CODEX_HISTORY_APPEND_LIMIT, CODEX_HISTORY_LOOKUP_LIMIT, CodexHistoryMessageSchema } from '@hapi/protocol'
 import { z } from 'zod'
 import { randomUUID } from 'node:crypto'
 import type { CopilotAgentMode } from '@hapi/protocol'
@@ -218,6 +218,11 @@ export function registerSessionHandlers(socket: CliSocketWithData, deps: Session
             ? store.messages.upsertToolCallMessage(sid, content, callId, localId, createdAt)
             : store.messages.addMessageSweepingLiveSnapshots(sid, content, localId, undefined, createdAt)
         const msg = stored.message
+        if (wasStored && localId?.startsWith(PEER_MESSAGE_LOCAL_ID_PREFIX)
+            && (session.metadata as Metadata | null)?.flavor === 'codex'
+            && isObject(content) && content.role === 'user' && isObject(content.meta) && content.meta.sentFrom === 'cli') {
+            store.noteUnconfirmedPeerEcho(sid, msg)
+        }
         // A merged row keeps its first snapshot's createdAt for stable
         // ordering, but derived todo/team versions must strictly advance
         // (setSessionTodos/setSessionTeamState gate on *_updated_at < candidate),
@@ -384,13 +389,27 @@ export function registerSessionHandlers(socket: CliSocketWithData, deps: Session
                 // starting a live turn or clearing the current session's blocker.
                 const localIds = pending.map(message => message.localId)
                 const invokedAt = Date.now()
-                const { updatedAt } = store.recordMessagesConsumed(sid, localIds, invokedAt, access.value.namespace)
+                const byInput = new Map<string, string[]>()
+                for (const row of pending) {
+                    if (row.message.role !== 'agent' || !row.inputLocalId || !row.localId.startsWith('codex:')) continue
+                    const ids = byInput.get(row.inputLocalId) ?? []
+                    ids.push(row.localId)
+                    byInput.set(row.inputLocalId, ids)
+                }
+                const { updatedAt, reordered } = store.runInTransaction(() => {
+                    const result = store.recordMessagesConsumed(sid, localIds, invokedAt, access.value.namespace)
+                    for (const [input, ids] of byInput) {
+                        if (store.messages.positionRecoveredTurn(sid, input, ids, 'replay')) result.reordered = true
+                    }
+                    return result
+                })
                 try {
                     onSessionActivity?.(sid, updatedAt)
                 } catch (err) {
                     console.error('onSessionActivity failed', err)
                 }
                 onWebappEvent?.({ type: 'messages-consumed', sessionId: sid, localIds, invokedAt })
+                if (reordered) onWebappEvent?.({ type: 'messages-invalidated', sessionId: sid, namespace: access.value.namespace })
             }
             ack({ ok: true })
         } catch (error) {
@@ -590,6 +609,7 @@ export function registerSessionHandlers(socket: CliSocketWithData, deps: Session
         // and one naming unknown local ids, consume nothing — clearing on
         // those erased a blocker the agent genuinely reported (#1717).
         let newlyDelivered = false
+        let reordered = false
         try {
             const consumedResult = store.recordMessagesConsumed(
                 data.sid,
@@ -611,6 +631,7 @@ export function registerSessionHandlers(socket: CliSocketWithData, deps: Session
             )
             sessionUpdatedAt = consumedResult.updatedAt
             newlyDelivered = consumedResult.consumed > 0
+            reordered = consumedResult.reordered
         } catch (err) {
             console.error('recordMessagesConsumed failed', err)
             return
@@ -675,6 +696,7 @@ export function registerSessionHandlers(socket: CliSocketWithData, deps: Session
         // Emit only after the DB transaction succeeds. This is an ACK-level
         // batch contract, so preserve its original timestamp even when IDs are
         // heterogeneous, replayed, or unknown. The web badge uses this live event.
+        if (reordered) onWebappEvent?.({ type: 'messages-invalidated', sessionId: data.sid, namespace: sessionAccess.value.namespace })
         onWebappEvent?.({ type: 'messages-consumed', sessionId: data.sid, localIds, invokedAt, ...(data.steered === true ? { steered: true } : {}) })
     })
 

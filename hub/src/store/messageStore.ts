@@ -1,7 +1,8 @@
 import type { Database } from 'bun:sqlite'
 
+import { isObject } from '@hapi/protocol'
 import { hasConversationMessageContent } from '@hapi/protocol/messages'
-import { decodeMessageContent } from './contentCodec'
+import { decodeMessageContent, encodeMessageContent } from './contentCodec'
 import { prepareCached } from './statementCache'
 
 import type { StoredMessage } from './types'
@@ -17,6 +18,7 @@ import {
     claimIndeterminateMessage,
     lookupQueuedMessage,
     getMessages,
+    getMessageByLocalId,
     getFirstMessages,
     getDeliverableMessagesAfter,
     getMessagesByPosition,
@@ -66,6 +68,7 @@ import {
 } from './messages'
 import {
     hasPotentiallyIncompleteMessageContent,
+    indexMessageContent,
     searchMessageContent,
     searchMessageContentInSession,
     type MessageContentSearchMatch,
@@ -243,12 +246,113 @@ export class MessageStore {
         return getMessageSeqById(this.db, sessionId, messageId)
     }
 
+    /** Mark an imported copy as history without destroying its import anchor. */
+    markTranscriptEcho(sessionId: string, messageId: string): void {
+        const row = this.getMessageById(sessionId, messageId)
+        if (!row || !isObject(row.content) || row.content.role !== 'user') return
+        const meta = isObject(row.content.meta) ? row.content.meta : {}
+        if (meta.isTranscriptEcho === true || meta.sentFrom !== 'cli') return
+        const encoded = encodeMessageContent({ ...row.content, meta: { ...meta, isTranscriptEcho: true } })
+        prepareCached(this.db, 'UPDATE messages SET content = ? WHERE session_id = ? AND id = ?')
+            .run(encoded, sessionId, messageId)
+        bumpMessageEpoch(this.db, sessionId)
+    }
+
+    /** Synthetic replay times can land after a newer turn. For native
+     * backfill, keep earlier progress and only move output that crossed
+     * a prompt or ready marker. A Desktop import has no per-item times.
+     * Preserve creation/arrival evidence and keep the search index in sync.
+     * Both callers hold the transaction that commits the recovered rows. */
+    positionRecoveredTurn(sessionId: string, inputId: string, imported: string[], source: 'desktop' | 'replay'): boolean {
+        const prompt = this.getMessageByLocalId(sessionId, inputId)
+        if (prompt?.invokedAt == null || !isObject(prompt.content) || prompt.content.role !== 'user') return false
+        const rows = imported.flatMap(id => {
+            const row = this.getMessageByLocalId(sessionId, id)
+            if (row?.invokedAt == null || !isObject(row.content)) return []
+            return source === 'desktop' || row.content.role === 'agent' ? [row] : []
+        })
+        if (!rows.length) return false
+        const ids = new Set(rows.map(row => row.id))
+        let at = prompt.invokedAt
+        let before = prompt.seq
+        if (source === 'replay') {
+            // Socket.IO can flush a later input ACK before the reconnect
+            // handler has any opportunity to recover the previous answer.
+            let cursor = { at, seq: before }
+            search: while (true) {
+                const page = this.getMessagesAfterPosition(sessionId, 200, cursor)
+                for (const row of page) {
+                    cursor = { at: row.invokedAt ?? row.createdAt, seq: row.seq }
+                    if (ids.has(row.id)) return false // already in its own turn
+                    if (row.invokedAt == null) continue
+                    const content = isObject(row.content) ? row.content : {}
+                    const body = isObject(content.content) ? content.content : {}
+                    if ((content.role === 'user' && !(isObject(content.meta) && content.meta.isTranscriptEcho === true))
+                        || (body.type === 'event' && isObject(body.data) && body.data.type === 'ready')) break search
+                    at = row.invokedAt
+                    before = row.seq
+                }
+                if (page.length < 200) return false
+            }
+        }
+        const tied = prepareCached(this.db, `
+            SELECT id FROM messages WHERE session_id = ? AND COALESCE(invoked_at, created_at) = ?
+              AND invoked_at IS NOT NULL AND seq > ? ORDER BY seq
+        `).all(sessionId, at, before) as { id: string }[]
+        if (rows.every((row, i) => tied[i]?.id === row.id)) return false
+        let seq = this.getMaxSeq(sessionId)
+        const update = prepareCached(this.db, 'UPDATE messages SET invoked_at = ?, seq = ? WHERE session_id = ? AND id = ?')
+        const trailing = tied.filter(row => !ids.has(row.id)).map(row => this.getMessageById(sessionId, row.id)!)
+        for (const message of [...rows, ...trailing]) {
+            update.run(at, ++seq, sessionId, message.id)
+            indexMessageContent(this.db, { ...message, seq, invokedAt: at })
+        }
+        bumpMessageEpoch(this.db, sessionId)
+        return true
+    }
+
+    getMessageByLocalId(sessionId: string, localId: string): StoredMessage | null {
+        return getMessageByLocalId(this.db, sessionId, localId)
+    }
+
     getMessageById(sessionId: string, messageId: string): StoredMessage | null {
         return getMessageById(this.db, sessionId, messageId)
     }
 
     getMessages(sessionId: string, limit: number = 200): StoredMessage[] {
         return getMessages(this.db, sessionId, limit)
+    }
+
+    /** Notice and receipt ids embed a globally unique member or receipt.
+     * A consumed row may remain in any intermediate transcript after clears
+     * or merges. Only a row inside the same namespace is delivery proof. */
+    hasConsumedSystemMessage(namespace: string, localId: string): boolean {
+        return !!prepareCached(this.db, `
+            SELECT 1 FROM messages m JOIN sessions s ON s.id = m.session_id
+            WHERE m.local_id = ? AND m.local_id GLOB 'hapi-*' AND m.invoked_at IS NOT NULL
+              AND s.namespace = ?
+            UNION ALL
+            SELECT 1 FROM retired_member_notices n JOIN sessions s ON s.id = n.member_id
+            WHERE n.local_id = ? AND s.namespace = ? LIMIT 1
+        `).get(localId, namespace, localId, namespace)
+    }
+
+    /** Scope a prior member's notice to the request it actually reported. */
+    memberWaitingFor(namespace: string, localId: string): string | undefined {
+        const row = prepareCached(this.db, `
+            SELECT m.content FROM messages m JOIN sessions s ON s.id = m.session_id
+            WHERE m.local_id = ? AND m.local_id GLOB 'hapi-*' AND s.namespace = ? LIMIT 1
+        `).get(localId, namespace) as { content: string | Uint8Array } | null
+        if (!row) {
+            const retained = prepareCached(this.db, `
+                SELECT n.subject FROM retired_member_notices n JOIN sessions s ON s.id = n.member_id
+                WHERE n.local_id = ? AND s.namespace = ? LIMIT 1
+            `).get(localId, namespace) as { subject: string | null } | undefined
+            return retained?.subject ?? undefined
+        }
+        const content = decodeMessageContent(row.content)
+        return isObject(content) && isObject(content.meta) && typeof content.meta.memberWaitingFor === 'string'
+            ? content.meta.memberWaitingFor : undefined
     }
 
     getFirstMessages(sessionId: string, limit: number = 50): StoredMessage[] {

@@ -2752,7 +2752,16 @@ export class SessionCache {
         throw new Error('Session was modified concurrently during reopen rollback')
     }
 
-    async deleteSession(sessionId: string): Promise<void> {
+    assertClearDeletable(sessionId: string): void {
+        const session = this.sessions.get(sessionId)
+        if (!session?.metadata || session.metadata.opencodeClearAborted) return
+        if (clearInProgress(session) || (session.metadata.flavor === 'opencode'
+            && this.store.isOpenCodeClearDeliveryGated(sessionId))) {
+            throw new Error('OpenCode /clear is still in progress')
+        }
+    }
+
+    async deleteSession(sessionId: string, options?: { mergedInto: string; copyHistory: () => void }): Promise<void> {
         const session = this.sessions.get(sessionId)
         if (!session) {
             throw new Error('Session not found')
@@ -2762,7 +2771,7 @@ export class SessionCache {
             throw new Error('Cannot delete active session')
         }
 
-        if (this.store.sessionJobs.getPrimaryRunning(sessionId)) {
+        if (!options && this.store.sessionJobs.getPrimaryRunning(sessionId)) {
             throw new Error(
                 'Cannot delete a session while an attached job is running. Complete or clear it first.'
             )
@@ -2772,13 +2781,26 @@ export class SessionCache {
             .list(sessionId)
             .flatMap((entry) => entry.attachments)
 
-        const deleted = this.store.sessions.deleteSession(sessionId, session.namespace)
-        if (!deleted) {
-            throw new Error('Failed to delete session')
+        this.assertClearDeletable(sessionId)
+        // A manual merge copies rows, unlike native dedup. Never publish
+        // either a new queue or a job redirect until retirement also commits.
+        const movedMembers = options ? this.store.runInTransaction(() => {
+            const target = this.sessions.get(options.mergedInto)
+            if (!target || target.active || target.namespace !== session.namespace) {
+                throw new Error('Merge destination is missing or active')
+            }
+            options.copyHistory()
+            this.persistAttachedJobRedirects(
+                sessionId, target.id, session.namespace,
+                this.resolveAttachedJobSessionId(target.id, session.namespace) === sessionId
+            )
+            return this.store.retireSession(sessionId, session.namespace, options)
+        }) : this.store.retireSession(sessionId, session.namespace)
+        if (options) {
+            this.refreshSession(options.mergedInto)
+            this.emitAttachedJobChanged(options.mergedInto, this.store.sessionJobs.getPrimaryRunning(options.mergedInto))
         }
-        // Explicit delete ends the conversation; ids merged into it must not
-        // resolve to a different row later.
-        this.store.sessionRedirects.deleteTargeting(sessionId, session.namespace)
+        for (const id of movedMembers) this.refreshSession(id)
 
         this.sessions.delete(sessionId)
         this.lastBroadcastAtBySessionId.delete(sessionId)
@@ -2799,6 +2821,7 @@ export class SessionCache {
             await deleteScratchlistSessionAttachmentDir(hapiHome, session.namespace, sessionId)
         })
 
+        if (options) this.hooks.onSessionMergedAway?.(sessionId, options.mergedInto)
         this.publisher.emit({ type: 'session-removed', sessionId, namespace: session.namespace })
     }
 
@@ -2945,20 +2968,34 @@ export class SessionCache {
             }
             : dshMergeGuard
 
-        if (!mergeGuard) {
-            return this.mergeUnguardedSessionData(oldSessionId, newSessionId, namespace, options)
+        // Resume can change the native identity. It still needs the same
+        // file staging and atomic transcript/receipt handoff as native dedup.
+        const sameRow = (snapshot: StoredSession): boolean => {
+            const current = this.store.sessions.getSessionByNamespace(snapshot.id, namespace)
+            if (!current || current.createdAt !== snapshot.createdAt || current.tag !== snapshot.tag) return false
+            const meta = MetadataSchema.safeParse(current.metadata)
+            return !meta.success || !this.clearBlocksMerge(snapshot.id, meta.data)
         }
+
+        // A live history-only handoff leaves both sessions in place. Its
+        // supervisor must resolve the new owner even while files are moving.
+        // A retiring or identity-guarded source must instead commit all
+        // redirects with the rest of the transfer.
+        const earlyJobHandoff = !mergeGuard && !options.deleteOldSession
+        if (earlyJobHandoff) this.transferAttachedJobs(oldSessionId, newSessionId, namespace)
 
         // Stage files before the ownership commit. Once the guard has been
         // revalidated, no await runs until SQLite has committed every row move.
         const stagedAttachments = await this.stageScratchlistAttachments(oldSessionId, newSessionId, namespace)
-        if (!this.mergeGuardStillHolds(mergeGuard, oldSessionId, newSessionId)) {
+        if (mergeGuard ? !this.mergeGuardStillHolds(mergeGuard, oldSessionId, newSessionId)
+            : !sameRow(oldStored) || !sameRow(newStored)) {
             await this.restoreStagedScratchlistAttachments(
                 stagedAttachments,
                 oldSessionId,
                 newSessionId,
                 namespace
             )
+            if (!mergeGuard) throw new Error('Session changed during resume merge')
             return
         }
 
@@ -2983,6 +3020,14 @@ export class SessionCache {
                 if (!this.stagedScratchlistAttachmentsStillMatch(stagedAttachments, oldSessionId, newSessionId)) {
                     return null
                 }
+                // Resolve versioned metadata conflicts before writing any
+                // job pointers derived from the target's current metadata.
+                this.transferSessionMetadata(
+                    oldSessionId,
+                    newSessionId,
+                    namespace,
+                    options.deleteOldSession
+                )
                 const movedMessages = this.store.messages.mergeSessionMessages(oldSessionId, newSessionId)
                 // mergeSessions deletes the source. mergeSessionHistory keeps it alive
                 // with the original socket, so its notify chain must stay on that id.
@@ -3001,7 +3046,7 @@ export class SessionCache {
                 // the operator's per-session notes, contradicting the v2.0
                 // promise that scratchlist survives reloads.
                 const movedScratchlist = this.store.scratchlist.transfer(oldSessionId, newSessionId)
-                const movedJobs = this.persistAttachedJobRedirects(
+                const movedJobs = earlyJobHandoff ? { moved: 0, collided: 0, keyRedirects: [] } : this.persistAttachedJobRedirects(
                     oldSessionId,
                     newSessionId,
                     namespace,
@@ -3015,6 +3060,7 @@ export class SessionCache {
                     : undefined
                 const sourceSnapshot = this.store.sessions.getSessionByNamespace(oldSessionId, namespace)
                 const targetSnapshot = this.store.sessions.getSessionByNamespace(newSessionId, namespace)
+                if (!sourceSnapshot || !targetSnapshot) throw new Error('Session disappeared during merge')
                 // The staged files already live under the target's directory. Move
                 // their rows and attachment paths in the same ownership transaction.
                 if (movedScratchlist.moved > 0) {
@@ -3027,34 +3073,20 @@ export class SessionCache {
                     }
                 }
 
-                const groupSessionIds = this.transferSessionMetadataAndGroup(
-                    oldSessionId,
-                    newSessionId,
-                    namespace,
-                    options.deleteOldSession
-                )
                 const applyNotifyCacheUpdate = this.transferMergedSessionFields(
                     oldSessionId,
                     newSessionId,
                     namespace,
-                    oldStored,
-                    newStored,
+                    sourceSnapshot,
+                    targetSnapshot,
                     options
                 )
 
+                let groupSessionIds: string[] = []
                 if (options.deleteOldSession) {
                     // Deleting the row cascades to its turns; they're the new row's history now.
                     this.store.turns.transferSession(oldSessionId, newSessionId)
-                    // Write the redirect before the row disappears so a concurrent
-                    // lookup of the old id never observes "neither row nor redirect".
-                    const parentTargetId = this.groupSuccessor(oldSessionId, newSessionId)
-                    this.store.sessionRedirects.record(oldSessionId, newSessionId, namespace, { messageTargetId: parentTargetId })
-                    const deleted = this.store.sessions.deleteSession(oldSessionId, namespace)
-                    if (!deleted) {
-                        throw new Error('Failed to delete old session during merge')
-                    }
-                    // So do the receipts waiting on it, or on a session that messaged it.
-                    this.store.sessionReceipts.transfer(oldSessionId, newSessionId, parentTargetId)
+                    groupSessionIds = this.store.retireSession(oldSessionId, namespace, { mergedInto: newSessionId })
                 }
 
                 return {
@@ -3092,6 +3124,7 @@ export class SessionCache {
                 newSessionId,
                 namespace
             )
+            if (!mergeGuard) throw new Error('Scratchlist changed during resume merge')
             return
         }
 
@@ -3184,28 +3217,12 @@ export class SessionCache {
         }
     }
 
-    // A native dedup can retire the pre-clear row long after its group
-    // moved on. Its transcript follows the native survivor, while members
-    // and pending replies belong to the already-established replacement.
-    private groupSuccessor(oldId: string, newId: string): string {
-        const chain = this.store.getMessageTargetChain(oldId)
-        if (!chain || chain.length < 2) return newId
-        let destination = newId
-        for (const [i, row] of chain.entries()) {
-            if (i + 1 === chain.length) break
-            const meta = row.metadata as { supersededBySessionId?: string } | null
-            if (!meta?.supersededBySessionId) break
-            destination = chain[i + 1]!.id
-        }
-        return destination
-    }
-
-    private transferSessionMetadataAndGroup(
+    private transferSessionMetadata(
         oldSessionId: string,
         newSessionId: string,
         namespace: string,
         deleteOldSession: boolean
-    ): string[] {
+    ): void {
         let metadataTransferred = false
         for (let attempt = 0; attempt < METADATA_RETRY_ATTEMPTS; attempt += 1) {
             const source = this.store.sessions.getSessionByNamespace(oldSessionId, namespace)
@@ -3222,183 +3239,6 @@ export class SessionCache {
             if (result.result === 'error') break
         }
         if (!metadataTransferred) throw new Error('Failed to preserve session metadata during merge')
-        return deleteOldSession
-            ? this.transferGroupMembership(oldSessionId, this.groupSuccessor(oldSessionId, newSessionId), namespace)
-            : []
-    }
-
-    /** Preserve the incremental merge ordering for callers without an identity guard. */
-    private async mergeUnguardedSessionData(
-        oldSessionId: string,
-        newSessionId: string,
-        namespace: string,
-        options: { deleteOldSession: boolean; mergeAgentState?: boolean }
-    ): Promise<void> {
-        if (oldSessionId === newSessionId) {
-            return
-        }
-
-        const oldStored = this.store.sessions.getSessionByNamespace(oldSessionId, namespace)
-        const newStored = this.store.sessions.getSessionByNamespace(newSessionId, namespace)
-        if (!oldStored || !newStored) {
-            throw new Error('Session not found for merge')
-        }
-
-        for (const sessionId of this.transferSessionMetadataAndGroup(
-            oldSessionId,
-            newSessionId,
-            namespace,
-            options.deleteOldSession
-        )) {
-            this.refreshSession(sessionId)
-        }
-
-        const movedMessages = this.store.messages.mergeSessionMessages(oldSessionId, newSessionId)
-        this.syncReadState(newSessionId)
-        if (!options.deleteOldSession) this.syncReadState(oldSessionId)
-        // mergeSessions deletes the source. mergeSessionHistory keeps it alive
-        // with the original socket, so its notify chain must stay on that id.
-        if (options.deleteOldSession) {
-            this.store.workGraph.reassignNotifySession(namespace, oldSessionId, newSessionId)
-        }
-        if (movedMessages.moved > 0) {
-            this.store.usage.transferSession(oldSessionId, newSessionId)
-            if (!options.deleteOldSession) {
-                this.publisher.emit({ type: 'messages-invalidated', sessionId: oldSessionId, namespace })
-            }
-            this.publisher.emit({ type: 'messages-invalidated', sessionId: newSessionId, namespace })
-        }
-
-        // tiann/hapi#920: transfer scratchlist rows BEFORE the
-        // deleteSession() call below fires `ON DELETE CASCADE` on
-        // `session_scratchlist.session_id`. Without this step every
-        // dedup (#448 agent-id collision) and every resume-of-inactive
-        // path (`syncEngine.resumeSession` -> here) silently destroys
-        // the operator's per-session notes, contradicting the v2.0
-        // promise that scratchlist survives reloads.
-        const movedScratchlist = this.store.scratchlist.transfer(oldSessionId, newSessionId)
-        // Snapshot before transfer: if newSessionId previously redirected its
-        // jobs to oldSessionId (A→B history, then B→A reclaim), clear that
-        // stale outgoing pointer so the reclaimed owner resolves to itself.
-        const targetWasRedirectedToSource =
-            this.resolveAttachedJobSessionId(newSessionId, namespace) === oldSessionId
-        const movedJobs = this.persistAttachedJobRedirects(
-            oldSessionId,
-            newSessionId,
-            namespace,
-            targetWasRedirectedToSource
-        )
-        // Redirect metadata is in SQLite now, but resolveAttachedJobSessionId
-        // still reads the in-memory SessionCache. Refresh before any await
-        // (scratchlist attachment I/O) so a concurrent heartbeat/terminal
-        // PATCH via the pre-merge $HAPI_SESSION_ID follows the pointer instead
-        // of 404ing on the emptied source row.
-        this.refreshSession(oldSessionId)
-        this.refreshSession(newSessionId)
-        // Source transfer pointer + acceptor list landed in the same SQLite
-        // commit as the row move. Merge can still spend time on scratchlist
-        // attachment I/O; retained $HAPI_SESSION_ID follows the pointer.
-        if (movedJobs.moved > 0 || movedJobs.collided > 0) {
-            this.emitAttachedJobChanged(
-                newSessionId,
-                this.store.sessionJobs.getPrimaryRunning(newSessionId)
-            )
-            if (!options.deleteOldSession) {
-                this.emitAttachedJobChanged(
-                    oldSessionId,
-                    this.store.sessionJobs.getPrimaryRunning(oldSessionId)
-                )
-            }
-        }
-        if (movedScratchlist.moved > 0) {
-            // Attachment hub paths embed the old session id. Re-key files +
-            // metadata so quota/resolve stay correct on the consolidated id.
-            const {
-                getHapiHomeDir,
-                moveScratchlistAttachmentFilesForSession,
-                deleteScratchlistSessionAttachmentDir,
-            } = await import('../scratchlistAttachments/storage')
-            const hapiHome = getHapiHomeDir()
-            for (const entry of this.store.scratchlist.list(newSessionId)) {
-                if (entry.attachments.length === 0) continue
-                const attachments = await moveScratchlistAttachmentFilesForSession(
-                    hapiHome,
-                    namespace,
-                    oldSessionId,
-                    newSessionId,
-                    entry.attachments,
-                )
-                if (attachments.some((att, i) => att.path !== entry.attachments[i]?.path)) {
-                    this.store.scratchlist.update(newSessionId, entry.entryId, { attachments })
-                }
-            }
-            // Collided SQL losers + orphan uploads still under the old dir.
-            await deleteScratchlistSessionAttachmentDir(hapiHome, namespace, oldSessionId)
-            // Rows landed on the consolidated session - invalidate so
-            // any client on the new id refetches.
-            this.emitScratchlistChanged(newSessionId)
-        } else if (movedScratchlist.collided > 0) {
-            // Every old entry lost the PK race — drop leftover hub blobs.
-            const { getHapiHomeDir, deleteScratchlistSessionAttachmentDir } = await import(
-                '../scratchlistAttachments/storage'
-            )
-            await deleteScratchlistSessionAttachmentDir(getHapiHomeDir(), namespace, oldSessionId)
-        }
-        if (!options.deleteOldSession && (movedScratchlist.moved > 0 || movedScratchlist.collided > 0)) {
-            // HAPI Bot PR #896: when every old entry collides (moved=0,
-            // collided>0) the transfer still deletes rows from the
-            // still-alive old session. Emit even when moved=0 so web
-            // clients viewing the old id drop stale cache entries that
-            // would 404 on edit/delete.
-            this.emitScratchlistChanged(oldSessionId)
-        }
-
-        this.transferMergedSessionFields(
-            oldSessionId,
-            newSessionId,
-            namespace,
-            oldStored,
-            newStored,
-            options
-        )?.()
-
-        if (options.deleteOldSession) {
-            // Deleting the row cascades to its turns; they're the new row's history now.
-            this.store.turns.transferSession(oldSessionId, newSessionId)
-            // Write the redirect before the row disappears so a concurrent
-            // lookup of the old id never observes "neither row nor redirect".
-            const parentTargetId = this.groupSuccessor(oldSessionId, newSessionId)
-            this.store.sessionRedirects.record(oldSessionId, newSessionId, namespace, { messageTargetId: parentTargetId })
-            const deleted = this.store.sessions.deleteSession(oldSessionId, namespace)
-            if (!deleted) {
-                throw new Error('Failed to delete old session during merge')
-            }
-
-            const existed = this.sessions.delete(oldSessionId)
-            if (existed) {
-                this.publisher.emit({ type: 'session-removed', sessionId: oldSessionId, namespace })
-            }
-            this.lastBroadcastAtBySessionId.delete(oldSessionId)
-            this.todoBackfillAttemptedSessionIds.delete(oldSessionId)
-            // The merged history is the new row's progress too — carry the
-            // clock over so a resume-rotated id does not start out stale.
-            const oldProgressAt = this.agentProgressAtBySessionId.get(oldSessionId)
-            if (oldProgressAt !== undefined) {
-                this.recordAgentProgress(newSessionId, oldProgressAt)
-            }
-            this.agentProgressAtBySessionId.delete(oldSessionId)
-            this.attachedJobEmitVersion.delete(oldSessionId)
-            // So do the receipts waiting on it, or on a session that messaged it.
-            this.store.sessionReceipts.transfer(oldSessionId, newSessionId, parentTargetId)
-            this.hooks.onSessionMergedAway?.(oldSessionId, newSessionId)
-        } else {
-            this.refreshSession(oldSessionId)
-        }
-
-        const refreshed = this.refreshSession(newSessionId)
-        if (refreshed) {
-            this.publisher.emit({ type: 'session-updated', sessionId: newSessionId, data: refreshed })
-        }
     }
 
     private transferMergedSessionFields(
@@ -3650,16 +3490,17 @@ export class SessionCache {
         return applyNotifyCacheUpdate
     }
 
+    private clearBlocksMerge(id: string, metadata: NonNullable<Session['metadata']>): boolean {
+        return clearInProgress({ metadata })
+            || (!!metadata.supersededBySessionId && !this.store.getMessageTargetChain(id))
+            || (metadata.flavor === 'opencode' && this.store.isOpenCodeClearDeliveryGated(id))
+    }
+
     /**
      * The identity a guarded merge planned for both rows, re-read from the
      * live cache: a reopen on either retained socket replaces its identity in
      * place while the merge waits on disk I/O.
      */
-    private clearBlocksMerge(id: string, metadata: NonNullable<Session['metadata']>): boolean {
-        return clearInProgress({ metadata })
-            || (metadata.flavor === 'opencode' && this.store.isOpenCodeClearDeliveryGated(id))
-    }
-
     private mergeGuardStillHolds(
         guard: SessionMergeGuard,
         oldSessionId: string,
@@ -4201,58 +4042,6 @@ export class SessionCache {
         return allocated
     }
 
-    /**
-     * Session groups name their leader by row id. When a merge replaces a row
-     * (resume, dedup), the group follows the surviving row: a replaced member
-     * stays in its group, and a replaced leader keeps its members.
-     */
-    private transferGroupMembership(oldSessionId: string, newSessionId: string, namespace: string): string[] {
-        const refreshedSessionIds: string[] = []
-        const leaderOf = (metadata: unknown): string | undefined => {
-            const leader = (metadata as { groupLeaderId?: unknown } | null)?.groupLeaderId
-            return typeof leader === 'string' && leader ? leader : undefined
-        }
-        const stored = (sessionId: string) => this.store.sessions.getSessionByNamespace(sessionId, namespace)
-        const oldLeader = leaderOf(stored(oldSessionId)?.metadata)
-        let newLeader = leaderOf(stored(newSessionId)?.metadata)
-        if (newLeader === oldSessionId) {
-            // A member takes over from its leader and leads the group itself.
-            this.setGroupLeader(newSessionId, null, namespace)
-            refreshedSessionIds.push(newSessionId)
-            newLeader = undefined
-        } else if (!newLeader && oldLeader && oldLeader !== newSessionId) {
-            this.setGroupLeader(newSessionId, oldLeader, namespace)
-            refreshedSessionIds.push(newSessionId)
-            newLeader = oldLeader
-        }
-        // Groups are two levels, so a member cannot take members along.
-        if (newLeader) return refreshedSessionIds
-        for (const session of this.store.sessions.getSessionsByNamespace(namespace)) {
-            if (session.id !== newSessionId && leaderOf(session.metadata) === oldSessionId) {
-                this.setGroupLeader(session.id, newSessionId, namespace)
-                refreshedSessionIds.push(session.id)
-            }
-        }
-        return refreshedSessionIds
-    }
-
-    private setGroupLeader(sessionId: string, groupLeaderId: string | null, namespace: string): void {
-        for (let attempt = 0; attempt < METADATA_RETRY_ATTEMPTS; attempt += 1) {
-            const stored = this.store.sessions.getSessionByNamespace(sessionId, namespace)
-            const metadata = stored?.metadata
-            if (!stored || typeof metadata !== 'object' || metadata === null || Array.isArray(metadata)) return
-            const result = this.store.sessions.updateSessionMetadata(
-                sessionId,
-                // `null` is the store's explicit-clear sentinel for carried fields.
-                { ...metadata, groupLeaderId },
-                stored.metadataVersion,
-                namespace,
-                { touchUpdatedAt: false, preservePreallocation: true }
-            )
-            if (result.result !== 'version-mismatch') break
-        }
-    }
-
     private mergeSessionMetadata(oldMetadata: unknown | null, newMetadata: unknown | null): unknown | null {
         return mergeSessionMetadataForSessionMerge(oldMetadata, newMetadata)
     }
@@ -4528,28 +4317,17 @@ export class SessionCache {
                         const liveIdentity = { machineId: agentId.machineId, sessionId: agentId.value }
                         if (!matchesConfirmedDshIdentity(liveTarget.metadata, liveIdentity)) continue
                         if (!matchesConfirmedDshIdentity(liveCandidate.metadata, liveIdentity)) continue
-                        // Heartbeats mutate the cached row in place, so the
-                        // sorted snapshot can never disagree with the live
-                        // row. Any active source now owns a live socket.
-                        if (liveCandidate.active) continue
                     }
+                    // A later donor can acquire a live socket while the
+                    // previous one's files move. A history-only transfer
+                    // would move its queue without its ACKs or reply watches.
+                    // Let the next dedup pass re-elect an active target.
+                    if (liveCandidate.active) continue
                     const identityGuard = plannedIdentity === null
                         ? undefined
-                        : { plannedIdentity, sourceWasActive: liveCandidate.active }
+                        : { plannedIdentity, sourceWasActive: false }
                     try {
-                        const candidate = this.sessions.get(id)
-                        if (candidate?.active) {
-                            // Keep the live session record/socket intact, but move its already
-                            // persisted history into the visible dedup target.  This preserves
-                            // left-sidebar dedup while making resumed/restarted sessions show
-                            // the full conversation history.
-                            await this.mergeSessionHistory(id, targetId, targetNamespace, {
-                                mergeAgentState: false,
-                                identityGuard
-                            })
-                        } else {
-                            await this.mergeSessions(id, targetId, targetNamespace, identityGuard)
-                        }
+                        await this.mergeSessions(id, targetId, targetNamespace, identityGuard)
                     } catch {
                         // best-effort: duplicate remains if merge fails
                     }

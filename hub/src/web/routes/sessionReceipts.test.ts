@@ -22,7 +22,9 @@ function setup() {
     })
     // The engine's namespace-aware session lookup, as the real one answers for stored rows.
     const resolveSessionAccess = (id: string, namespace: string, opts?: { followRedirects?: boolean | 'messages' }) => {
-        const sessionId = opts?.followRedirects === 'messages' ? store.sessionRedirects.resolveForMessages(id, namespace) ?? id : id
+        const redirect = opts?.followRedirects === 'messages'
+            ? store.sessionRedirects.resolveForMessages(id, namespace) : store.sessionRedirects.resolve(id, namespace)
+        const sessionId = !store.sessions.getSession(id) && opts?.followRedirects ? redirect ?? id : id
         const stored = store.sessions.getSession(sessionId)
         return stored && stored.namespace === namespace
             ? { ok: true as const, sessionId, session: { id: sessionId } }
@@ -31,9 +33,7 @@ function setup() {
     const engine = {
         sessionReceipts: receipts,
         getSession: (sessionId: string) => sessions.get(sessionId) ?? null,
-        resolveSessionAccess,
-        sessionHasMessage: (sessionId: string, localId: string) =>
-            store.messages.lookupQueuedMessage(sessionId, localId).status !== 'absent'
+        resolveSessionAccess
     } as unknown as SyncEngine
     const app = new Hono<WebAppEnv>()
     app.use('*', async (c, next) => {
@@ -54,6 +54,80 @@ async function call(app: Hono<WebAppEnv>, method: 'GET' | 'POST', path: string, 
 }
 
 describe('session receipt routes', () => {
+    it('registers on the worker holding a reserved task and deduplicates a retry by the new leader', async () => {
+        const { app, store } = setup()
+        for (const [id, metadata] of [
+            ['leader', { supersededBySessionId: 'next' }], ['next', {}],
+            ['worker', { opencodeClearOperation: { state: 'reserved', replacementSessionId: 'reserved' } }],
+            ['reserved', {}], ['other', {}]
+        ] as const) {
+            store.sessions.getOrCreateSession(id, { path: '/tmp', ...metadata }, null, 'default', undefined, undefined, undefined, id)
+        }
+        store.messages.addMessage('reserved', {
+            role: 'user', content: { type: 'text', text: 'question' }, meta: { peerCallerSessionId: 'leader' }
+        }, 'ping-peer-q')
+        const register = (parentSessionId: string) => call(app, 'POST', '/sessions/worker/receipts', {
+            parentSessionId, taskLocalId: 'ping-peer-q', kind: 'turn_end'
+        })
+        expect(await call(app, 'GET', '/sessions/worker/peer-task?localId=ping-peer-q'))
+            .toMatchObject({ status: 200, body: { sessionId: 'reserved' } })
+        const locate = '/sessions/worker/peer-task?localId=ping-peer-q&parentSessionId='
+        expect(await call(app, 'GET', locate + 'leader')).toMatchObject({
+            status: 200,
+            body: { sessionId: 'reserved', parentSessionId: 'next', messageId: store.messages.getMessageByLocalId('reserved', 'ping-peer-q')!.id }
+        })
+        expect(await call(app, 'GET', locate + 'other')).toMatchObject({ status: 409, body: { code: 'parent_mismatch' } })
+        const first = await register('leader')
+        expect(first).toMatchObject({ status: 201, body: { receipt: { childSessionId: 'reserved', parentSessionId: 'next' } } })
+        expect(await register('next')).toEqual(first)
+        expect((await register('other')).status).toBe(409)
+        const [receipt] = store.sessionReceipts.listUnsettled()
+        expect(store.sessionReceipts.listUnsettled()).toHaveLength(1)
+        store.retireSession('next', 'default')
+        store.sessions.getOrCreateSession('unrelated', { path: '/tmp' }, null, 'default', undefined, undefined, undefined, 'next')
+        expect(store.sessionReceipts.get(receipt!.id)?.state).toBe('failed')
+        expect(store.sessionReceipts.canDeliver(receipt!.id, 'next')).toBe(false)
+    })
+
+    it('does not look for a clear task in another namespace', async () => {
+        const { app, store } = setup()
+        for (const id of ['leader', 'worker', 'target']) {
+            const meta = id === 'worker' ? { supersededBySessionId: 'target' } : {}
+            store.sessions.getOrCreateSession(id, { path: '/tmp', ...meta }, null, id === 'target' ? 'other' : 'default',
+                undefined, undefined, undefined, id)
+        }
+        store.messages.addMessage('target', { role: 'user' }, 'task')
+        const result = await call(app, 'POST', '/sessions/worker/receipts', {
+            parentSessionId: 'leader', taskLocalId: 'task', kind: 'turn_end'
+        })
+        expect(result).toMatchObject({ status: 404, body: { code: 'task_not_found' } })
+    })
+
+    it('finds a removed worker by its actual task, refusing ambiguous split histories', async () => {
+        const { app, store } = setup()
+        for (const id of ['history', 'current', 'leader']) {
+            store.sessions.getOrCreateSession(id, { path: '/tmp' }, null, 'default', undefined, undefined, undefined, id)
+        }
+        store.sessionRedirects.record('worker', 'history', 'default', { messageTargetId: 'current' })
+        for (const owner of ['history', 'current']) {
+            for (const id of [owner, 'collision']) {
+                store.messages.addMessage(owner, { role: 'user', content: { type: 'text', text: 'task' } }, id)
+            }
+        }
+        const register = (taskLocalId: string) => call(app, 'POST', '/sessions/worker/receipts', {
+            parentSessionId: 'leader', taskLocalId, kind: 'turn_end'
+        })
+        for (const id of ['history', 'current']) {
+            expect(await register(id)).toMatchObject({ status: 201, body: { receipt: { childSessionId: id } } })
+        }
+        expect(await call(app, 'GET', '/sessions/worker/peer-task?localId=current'))
+            .toMatchObject({ status: 200, body: { sessionId: 'current' } })
+        expect(await call(app, 'GET', '/sessions/worker/peer-task?localId=collision'))
+            .toMatchObject({ status: 409, body: { code: 'ambiguous_task' } })
+        expect(await register('collision')).toMatchObject({ status: 409, body: { code: 'ambiguous_task' } })
+        expect(store.sessionReceipts.listUnsettled()).toHaveLength(2)
+    })
+
     it('registers a late receipt for the logical caller after both clear and native dedup', async () => {
         const { app, store } = setup()
         for (const id of ['history', 'current', 'worker']) {

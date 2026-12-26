@@ -773,6 +773,216 @@ describe('SessionReceiptService: what the child reports itself', () => {
         expect(h.store.sessionReceipts.listUnsettled()).toHaveLength(0)
     })
 
+    it('recovers a pending pre-upgrade receipt whose prompt already moved on clear', async () => {
+        const h = makeHarness()
+        session(h, 'home')
+        session(h, 'old')
+        session(h, 'new')
+        const old = h.store.sessions.getSession('old')!
+        h.store.sessions.updateSessionMetadata('old', { path: '/tmp', supersededBySessionId: 'new' }, old.metadataVersion, 'default')
+        const receipt = h.store.sessionReceipts.insert({
+            ...request(), childSessionId: 'old', now: h.now()
+        })
+        childTakes(h, 'new', 'task-1', ['new answer'])
+        h.service.sweep()
+        h.service.onTurnEndMarker('new')
+        await settle()
+        expect(h.store.sessionReceipts.get(receipt.id)).toMatchObject({ childSessionId: 'new', state: 'delivered' })
+        expect(h.sent[0].text).toContain('new answer')
+    })
+
+    it.each([true, false])('stops a peer watch at a direct Web steer (caller metadata: %s)', async withCaller => {
+        const h = makeHarness()
+        for (const id of ['worker', 'home']) session(h, id)
+        const add = (id: string, at: number, peer: boolean) => {
+            h.store.messages.addMessage('worker', {
+                role: 'user', content: { type: 'text', text: id }, meta: { sentFrom: 'webapp', peerCallerSessionId: peer && withCaller ? 'home' : undefined }
+            }, id, null, at)
+            h.store.recordMessagesConsumed('worker', [id], at, 'default', { steered: !peer })
+        }
+        add('ping-peer-a', 500, true)
+        h.service.register('worker', { ...request(), taskLocalId: 'ping-peer-a' })
+        h.store.messages.addMessage('worker', { role: 'agent', content: { type: 'text', text: 'progress' } }, undefined, null, 501)
+        add('web', 510, false)
+        h.store.messages.addMessage('worker', { role: 'agent', content: { type: 'text', text: 'private' } }, undefined, null, 511)
+        h.service.onTurnEndMarker('worker')
+        await settle()
+        expect(h.sent[0].text).toContain('progress')
+        expect(h.sent[0].text).not.toContain('private')
+    })
+
+    it.each(['hapiMixedPeerBatch', 'hapiUnconfirmedPeerEcho'])('settles offline %s without a 1ms retry loop', async marker => {
+        const h = makeHarness()
+        session(h, 'home')
+        session(h, 'worker', { active: false })
+        h.store.messages.addMessage('worker', {
+            role: 'user', content: { type: 'text', text: 'task' }, meta: { [marker]: true }
+        }, 'task-1', null, 500)
+        h.store.recordMessagesConsumed('worker', ['task-1'], 501, 'default')
+        const r = h.service.register('worker', request())
+        h.advance(RECEIPT_AWAY_GRACE_MS)
+        h.fire()
+        await settle()
+        expect(h.store.sessionReceipts.get(r.id)?.state).toBe('delivered')
+        expect(h.pendingTimers()).toEqual([])
+        expect(h.sent[0].text).toContain('withheld')
+    })
+
+    it.each(['default', 'another'])('revokes follow-ups when a deleted id is reused in %s', async namespace => {
+        const h = makeHarness()
+        session(h, 'home')
+        session(h, 'worker')
+        const receipt = h.service.register('worker', request())
+        childTakes(h, 'worker', 'task-1', ['original'])
+        h.service.onTurnEndMarker('worker')
+        await settle()
+        expect(h.sent).toHaveLength(1)
+        h.store.sessions.deleteSession('home', 'default')
+        h.service.forgetSession('home')
+        h.store.sessions.getOrCreateSession('new', { path: '/tmp' }, null, namespace, undefined, undefined, undefined, 'home')
+        h.store.messages.addMessage('worker', { role: 'agent', content: { type: 'text', text: 'late' } }, undefined, null, 550)
+        h.service.onTurnEndMarker('worker')
+        await settle()
+        expect(h.store.sessionReceipts.canDeliver(receipt.id, 'home')).toBe(false)
+        expect(h.sent).toHaveLength(1)
+    })
+
+    it.each([true, false])('recovers a full batch after a per-row cancellation ACK (same caller: %s)', async same => {
+        const h = makeHarness()
+        for (const id of ['worker', 'home', 'other']) session(h, id)
+        const ids = ['ping-peer-a', 'ping-peer-b']
+        for (const [i, id] of ids.entries()) {
+            const owner = i === 0 || same ? 'home' : 'other'
+            h.store.messages.addMessage('worker', {
+                role: 'user', content: { type: 'text', text: id }, meta: { peerCallerSessionId: owner }
+            }, id, null, 500)
+            h.service.register('worker', { ...request(owner), taskLocalId: id })
+        }
+        h.store.messages.markMessagesInvoked('worker', [ids[0]], 510)
+        h.store.recordMessagesConsumed('worker', ids, 520, 'default')
+        h.store.messages.addMessage('worker', { role: 'agent', content: { type: 'text', text: 'combined' } }, undefined, null, 530)
+        h.service.onTurnEndMarker('worker')
+        await settle()
+        expect(h.sent).toHaveLength(same ? 1 : 2)
+        expect(h.sent.some(msg => msg.text.includes('combined'))).toBe(same)
+        if (!same) expect(h.sent.every(msg => msg.text.includes('withheld'))).toBe(true)
+    })
+
+    it.each([true, false])('honors a batch ACK even if every cancellation already reported consumed (same owner: %s)', async same => {
+        const h = makeHarness()
+        for (const id of ['worker', 'home', 'other']) session(h, id)
+        const ids = ['ping-peer-first', 'ping-peer-second']
+        for (const [index, id] of ids.entries()) {
+            const caller = same || index === 0 ? 'home' : 'other'
+            h.store.messages.addMessage('worker', {
+                role: 'user', content: { type: 'text', text: id }, meta: { peerCallerSessionId: caller }
+            }, id, null, 500)
+            h.service.register('worker', { ...request(caller), taskLocalId: id })
+            h.store.recordMessagesConsumed('worker', [id], 510 + index, 'default', { provisional: true })
+        }
+        expect(h.store.recordMessagesConsumed('worker', ids, 520, 'default').consumed).toBe(0)
+        const before = h.store.messages.getAllMessages('worker')
+        h.store.recordMessagesConsumed('worker', ids, 530, 'default')
+        expect(h.store.messages.getAllMessages('worker')).toEqual(before)
+        h.store.messages.addMessage('worker', { role: 'agent', content: { type: 'text', text: 'combined' } }, undefined, null, 540)
+        h.service.onTurnEndMarker('worker')
+        await settle()
+        expect(h.sent).toHaveLength(same ? 1 : 2)
+        expect(h.sent.some(row => row.text.includes('combined'))).toBe(same)
+        if (!same) expect(h.sent.every(row => row.text.includes('withheld'))).toBe(true)
+    })
+
+    it.each([true, false])('keeps continuation order when cancel stamps the second member in the ACK millisecond (prior reply: %s)', async prior => {
+        const h = makeHarness()
+        for (const id of ['worker', 'home']) session(h, id)
+        const ids = ['ping-peer-a', 'ping-peer-b']
+        for (const id of ids) {
+            h.store.messages.addMessage('worker', {
+                role: 'user', content: { type: 'text', text: id }, meta: { peerCallerSessionId: 'home' }
+            }, id, null, 500)
+            h.service.register('worker', { ...request(), taskLocalId: id })
+        }
+        if (prior) h.store.messages.addMessage('worker', {
+            role: 'agent', content: { type: 'text', text: 'previous' }
+        }, undefined, null, 520)
+        h.store.recordMessagesConsumed('worker', [ids[1]], 520, 'default', { provisional: true })
+        h.store.recordMessagesConsumed('worker', ids, 520, 'default')
+        h.store.messages.addMessage('worker', { role: 'agent', content: { type: 'text', text: 'final' } }, undefined, null, 530)
+        h.service.onTurnEndMarker('worker')
+        await settle()
+        expect(h.sent).toHaveLength(1)
+        expect(h.sent[0].text).toContain('final')
+    })
+
+    it('places a queued task after a previous answer and ready stamped in the same millisecond as its ACK', async () => {
+        const h = makeHarness()
+        for (const id of ['home', 'other', 'worker']) session(h, id)
+        const queue = (parent: string) => {
+            const id = 'ping-peer-' + parent
+            h.store.messages.addMessage('worker', {
+                role: 'user', content: { type: 'text', text: id }, meta: { peerCallerSessionId: parent }
+            }, id, null, 500)
+            return id
+        }
+        const finish = (text: string, at: number) => {
+            h.store.messages.addMessage('worker', { role: 'agent', content: { type: 'text', text } }, undefined, null, at)
+            h.store.messages.addMessage('worker', { role: 'agent', content: { type: 'event', data: { type: 'ready' } } }, undefined, null, at)
+        }
+        const first = queue('home')
+        h.store.recordMessagesConsumed('worker', [first], 510, 'default')
+        const second = queue('other')
+        finish('first result', 520)
+        expect(h.store.recordMessagesConsumed('worker', [second], 520, 'default').reordered).toBe(true)
+        h.service.register('worker', { ...request('other'), taskLocalId: second })
+        h.service.register('worker', { ...request('home'), taskLocalId: first })
+        await settle()
+        expect(h.sent.map(msg => msg.sessionId)).toEqual(['home'])
+        expect(h.sent[0].text).toContain('first result')
+        finish('second result', 520)
+        h.service.onTurnEndMarker('worker')
+        await settle()
+        expect(h.sent).toHaveLength(2)
+        expect(h.sent[1].sessionId).toBe('other')
+        expect(h.sent[1].text).toContain('second result')
+    })
+
+    it.each([true, false])('retires a cancelled task even if a legacy writer reuses its local id (delivered: %s)', async delivered => {
+        const h = makeHarness()
+        for (const id of ['worker', 'home', 'other']) session(h, id)
+        const id = 'ping-peer-canceled'
+        const task = { role: 'user', content: { type: 'text', text: 'task' }, meta: { peerCallerSessionId: 'home' } }
+        h.store.addMessageForCurrentSession('worker', task, id)
+        const receipt = h.service.register('worker', { ...request(), taskLocalId: id })
+        h.store.messages.deleteQueuedMessageById('worker', id)
+        if (delivered) await h.service.deliver(receipt.id)
+        expect(() => h.store.addMessageForCurrentSession('worker', task, id)).toThrow('different peer task')
+        childTakes(h, 'worker', id, ['another result'])
+        h.service.onTurnEndMarker('worker')
+        await settle()
+        await h.service.deliver(receipt.id)
+        expect(h.sent).toHaveLength(1)
+        expect(h.sent[0].text).toContain('was canceled')
+    })
+
+    it.each([false, true])('withholds a legacy echo missing its original ACK (early cancel: %s)', async early => {
+        const h = makeHarness()
+        for (const id of ['home', 'worker']) session(h, id)
+        const id = 'ping-peer-a'
+        const task = h.store.messages.addMessage('worker', {
+            role: 'user', content: { type: 'text', text: id }, meta: { peerCallerSessionId: 'home' }
+        }, id, null, 500)
+        h.service.register('worker', { ...request(), taskLocalId: id })
+        if (early) h.store.recordMessagesConsumed('worker', [id], 580, 'default', { provisional: true })
+        h.store.noteUnconfirmedPeerEcho('worker', h.store.messages.getMessageById('worker', task.id)!)
+        h.store.recordMessagesConsumed('worker', [id], 600, 'default')
+        h.store.messages.addMessage('worker', { role: 'agent', content: { type: 'text', text: 'Combined answer' } }, undefined, null, 610)
+        h.service.onTurnEndMarker('worker')
+        await settle()
+        expect(h.sent).toHaveLength(1)
+        expect(h.sent[0].text).toContain('different callers')
+        expect(h.sent[0].text).not.toContain('Combined answer')
+    })
+
     it.each(['registered', 'unregistered', 'legacy', 'human'])('never forwards a mixed native reply (%s second caller)', async mode => {
         const h = makeHarness()
         for (const id of ['home', 'other', 'worker']) session(h, id)
@@ -1080,6 +1290,57 @@ describe('SessionReceiptService across a hub restart', () => {
     }
     afterEach(() => {
         for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true })
+    })
+
+    it.each(['before', 'after', 'legacy'])('binds the caller instance if registration is %s replacement deletion', async timing => {
+        const dbPath = restartableDir()
+        const first = makeHarness({ dbPath })
+        for (const id of ['worker', 'home', 'successor']) session(first, id)
+        const parent = first.store.sessions.getSession('home')!
+        first.store.sessions.updateSessionMetadata('home', {
+            path: '/tmp', supersededBySessionId: 'successor'
+        }, parent.metadataVersion, 'default')
+        const taskLocalId = 'ping-peer-old'
+        const registration = { ...request(), taskLocalId }
+        const content = { role: 'user', content: { type: 'text', text: 'job' }, meta: { peerCallerSessionId: 'home' } }
+        if (timing === 'legacy') {
+            first.store.messages.addMessage('worker', content, taskLocalId)
+            first.store.sessionReceipts.insert({ ...registration, childSessionId: 'worker', now: first.now() })
+        } else {
+            first.store.addMessageForCurrentSession('worker', content, taskLocalId)
+            if (timing === 'before') first.service.register('worker', registration)
+        }
+        first.service.dispose()
+        first.store.close()
+        const h = makeHarness({ dbPath })
+        try {
+            h.store.retireSession('successor', 'default')
+            h.store.sessions.getOrCreateSession('new', { path: '/unrelated' }, null, 'default', undefined, undefined, undefined, 'successor')
+            for (const id of ['home', 'successor', 'worker']) beat(h, id, false)
+            h.service.sweep()
+            if (timing === 'after') {
+                expect(() => h.service.register('worker', registration)).toThrow('does not own')
+                expect(() => h.service.register('worker', { ...registration, parentSessionId: 'successor' })).toThrow('does not own')
+            }
+            childTakes(h, 'worker', taskLocalId, ['old result'])
+            h.service.onTurnEndMarker('worker')
+            await settle()
+            expect(h.store.sessionReceipts.listUnsettled()).toEqual([])
+            expect(h.sent).toEqual([])
+        } finally { h.service.dispose(); h.store.close() }
+    })
+
+    it('retains the original caller proof when a native merge really moves ownership', () => {
+        const h = makeHarness()
+        for (const id of ['home', 'new', 'worker']) session(h, id)
+        const taskLocalId = 'ping-peer-handed-off'
+        h.store.addMessageForCurrentSession('worker', {
+            role: 'user', content: { type: 'text', text: 'job' }, meta: { peerCallerSessionId: 'home' }
+        }, taskLocalId)
+        h.store.retireSession('home', 'default', { mergedInto: 'new' })
+        h.store.sessions.getOrCreateSession('another', { path: '/different' }, null, 'default', undefined, undefined, undefined, 'home')
+        expect(() => h.service.register('worker', { ...request(), taskLocalId })).toThrow('does not own')
+        expect(h.service.register('worker', { ...request('new'), taskLocalId }).parentSessionId).toBe('new')
     })
 
     it('coalesces receipts for the same answer across a steer, retry and restart, but keeps later tasks', async () => {

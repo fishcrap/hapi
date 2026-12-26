@@ -28,6 +28,18 @@ export function messageReplacementId(metadata: unknown): string | null {
 
 type TargetSession = { id: string; namespace: string; metadata?: unknown }
 
+/** A reservation accepts queued messages, but only a completed clear
+ * transfers permanent ownership of jobs, members and peer callers. */
+export function committedMessageTarget<T extends TargetSession>(chain: T[]): T | undefined {
+    let target = chain[0]
+    for (const next of chain.slice(1)) {
+        const meta = target?.metadata as { supersededBySessionId?: string; opencodeClearOperation?: { state?: string } } | null
+        if (!meta?.supersededBySessionId && meta?.opencodeClearOperation?.state !== 'completed') break
+        target = next
+    }
+    return target
+}
+
 /**
  * Keep the original row and every successor for notice deduplication. Both
  * cache-side wake decisions and transactional writes validate the entire path.

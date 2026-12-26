@@ -12,15 +12,18 @@ type Poll = {
     earlier?: string
     replyAfterTask?: boolean
     later?: string
+    taskCaller?: string
+    boundCaller?: boolean
     laterCaller?: string
     mixedBatch?: boolean
+    unconfirmedEcho?: boolean
     sameTime?: boolean
     batched?: boolean
     ready?: boolean
     active?: boolean
 }
 
-function hub(options: { polls?: Poll[]; scheduled?: string; canceled?: boolean; offPage?: boolean; oldHub?: boolean } = {}) {
+function hub(options: { taskLocalId?: string; polls?: Poll[]; scheduled?: string; canceled?: boolean; offPage?: boolean; oldHub?: boolean } = {}) {
     const posts: Array<{ url: string; body: any }> = []
     const polls = [...(options.polls ?? [])]
     let current = polls[0]
@@ -49,8 +52,11 @@ function hub(options: { polls?: Poll[]; scheduled?: string; canceled?: boolean; 
                 }, { id: 'r2', content: text('agent', c.later) })
                 if (c.ready) after.push({ id: 'e', content: { role: 'agent', content: { type: 'event', data: { type: 'ready' } } } })
                 if (options.scheduled) after.push({ id: 's', scheduledAt: 1, content: text('user', options.scheduled) })
-                const task = { id: 't', localId: 'task-1', invoked: c.invoked, content: {
-                    ...text('user', 'task'), meta: { hapiMixedPeerBatch: c.mixedBatch }
+                const task = { id: 't', localId: options.taskLocalId ?? 'task-1', invoked: c.invoked, content: {
+                    ...text('user', 'task'), meta: {
+                        hapiMixedPeerBatch: c.mixedBatch, hapiUnconfirmedPeerEcho: c.unconfirmedEcho,
+                        peerCallerSessionId: c.taskCaller, hapiCallerInstance: c.boundCaller ? 'instance' : undefined
+                    }
                 } }
                 const rows: any[] = [
                     ...before.map((row, i) => ({ ...row, seq: i + 1 })),
@@ -126,13 +132,22 @@ describe('forwardPeerReply', () => {
         expect(await forwarded([poll, poll])).toEqual(['Reply from peer [Peer](/sessions/peer-1):\n\nmy answer'])
     })
 
+    it.each([false, true])('keeps Web input private after a legacy peer task (same timestamp: %s)', async sameTime => {
+        const taskLocalId = 'ping-peer-legacy'
+        const poll = { ...done('progress'), later: 'web result', sameTime }
+        const { posts, auth } = hub({ polls: [poll, poll], taskLocalId })
+        await forwardPeerReply({ ...auth, peerSessionId: 'peer-1', taskLocalId, callerSessionId: 'caller', sleep: async () => {} })
+        expect(posts.filter(p => p.url.endsWith('/sessions/caller/messages')).map(p => p.body.text))
+            .toEqual(['Reply from peer [Peer](/sessions/peer-1):\n\nprogress'])
+    })
+
     it('keeps a later correction from the same caller', async () => {
         const poll = { ...done('first'), laterCaller: 'caller', later: 'my correction' }
         expect((await forwarded([poll, poll]))[0]).toContain('my correction')
     })
 
-    it('withholds a mixed native batch even if the watched message was last', async () => {
-        const poll = { ...done('shared answer body'), mixedBatch: true }
+    it.each(['mixedBatch', 'unconfirmedEcho'])('withholds an ambiguous reply even if the watched message was last (%s)', async flag => {
+        const poll = { ...done('shared answer body'), [flag]: true }
         const [message] = await forwarded([poll, poll])
         expect(message).not.toContain('shared answer body')
         expect(message).toContain('different callers')
@@ -166,6 +181,44 @@ describe('forwardPeerReply', () => {
         const offline = { thinking: false, invoked: false, active: false, reply: 'answer to an earlier task', replyAfterTask: true }
         expect(await forwarded([offline, offline, offline, done('answer'), done('answer')]))
             .toEqual(['Reply from peer [Peer](/sessions/peer-1):\n\nanswer'])
+    })
+
+    it.each([true, false])('follows the unique task across a worker change (old row deleted: %s)', async gone => {
+        const { auth, http, posts } = hub({ polls: [done('result'), done('result')] })
+        const original = http.get.bind(http)
+        http.get = (async (url: string, config: unknown) => {
+            if (url.endsWith('/peer-task')) return { status: 200, data: { sessionId: 'successor' } }
+            if (url.endsWith('/peer-1') && gone) return { status: 404, data: {} }
+            if (url.endsWith('/peer-1/messages')) return { status: 200, data: { messages: [] } }
+            return original(url, config as never)
+        }) as AxiosInstance['get']
+        let time = 0
+        await forwardPeerReply({ ...auth, peerSessionId: 'peer-1', taskLocalId: 'task-1', callerSessionId: 'caller',
+            now: () => time, sleep: async () => { time += 1_000_000 } })
+        const replies = posts.filter(p => p.url.endsWith('/sessions/caller/messages'))
+        expect(replies.map(p => p.body.text)).toEqual(['Reply from peer [Peer](/sessions/successor):\n\nresult'])
+    })
+
+    it.each([false, true])('never forwards a task claimed by a different caller (bound: %s)', async boundCaller => {
+        const poll = { ...done('private'), taskCaller: 'other', boundCaller }
+        const { auth, http, posts } = hub({ polls: [poll, poll] })
+        const original = http.get.bind(http)
+        http.get = (async (url: string, config: unknown) => url.endsWith('/peer-task')
+            ? { status: 409, data: { code: 'parent_mismatch' } } : original(url, config as never)) as AxiosInstance['get']
+        await expect(forwardPeerReply({ ...auth, peerSessionId: 'peer-1', taskLocalId: 'task-1',
+            callerSessionId: 'caller', sleep: async () => {} })).rejects.toMatchObject({ code: 'ambiguous' })
+        expect(posts.some(post => post.url.endsWith('/messages'))).toBe(false)
+    })
+
+    it('ends the watch if a merged worker lost the task to cancellation', async () => {
+        const { auth, http, posts } = hub()
+        let elapsed = 0
+        http.get = (async (url: string) => ({ status: 404, data: url.endsWith('/peer-task')
+            ? { code: 'task_not_found' } : {} })) as AxiosInstance['get']
+        await forwardPeerReply({ ...auth, peerSessionId: 'peer-1', taskLocalId: 'task-1', callerSessionId: 'caller',
+            now: () => elapsed, sleep: async () => { elapsed += 1_000_000 } })
+        expect(elapsed).toBe(1_000_000)
+        expect(posts.find(p => p.url.endsWith('/messages'))?.body.text).toContain('canceled')
     })
 
     it('reports a canceled task instead of forwarding an unrelated answer', async () => {

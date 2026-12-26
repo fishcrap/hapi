@@ -1,3 +1,5 @@
+import { PEER_MESSAGE_LOCAL_ID_PREFIX } from '@hapi/protocol'
+import { isMergedCodexEcho } from '../../../store/messages'
 import type { LocalTranscript } from '@hapi/protocol/localTranscript'
 import type { Store } from '../../../store'
 import type { StoredMessage } from '../../../store'
@@ -180,7 +182,14 @@ export function matchContentPrefix(options: {
     // Most recently updated first: on a tie the newest session wins.
     const ordered = [...(owners.length > 0 ? owners : related)].sort((a, b) => b.updatedAt - a.updatedAt)
     for (const candidate of ordered) {
-        const storedMessages = options.getAllMessages(candidate.sessionId)
+        // Manual merges and recovered queued turns can have a different
+        // insertion order from the native conversation. Compare the visible
+        // peer transcript, without consuming a second key for a known mirror.
+        const rows = options.getAllMessages(candidate.sessionId)
+        const storedMessages = rows.some(row => row.localId?.startsWith(PEER_MESSAGE_LOCAL_ID_PREFIX))
+            ? rows.filter(row => !isMergedCodexEcho(row)).sort((a, b) =>
+                (a.invokedAt ?? a.createdAt) - (b.invokedAt ?? b.createdAt) || a.seq - b.seq)
+            : rows
         const storedKeys = comparableKeys(storedMessages, compareKey)
         const lastConsumed = alignStoredPrefix(storedKeys, transcriptKeys)
         if (lastConsumed === null) continue

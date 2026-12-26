@@ -8,7 +8,8 @@ export class EventPublisher {
 
     constructor(
         private readonly sseManager: SSEManager,
-        private readonly resolveNamespace: (event: SyncEvent) => string | undefined
+        private readonly resolveNamespace: (event: SyncEvent) => string | undefined,
+        private readonly canPublishSession?: (sessionId: string) => boolean
     ) {
     }
 
@@ -18,6 +19,8 @@ export class EventPublisher {
     }
 
     emit(event: SyncEvent): void {
+        if ((event.type === 'session-added' || event.type === 'session-updated')
+            && this.canPublishSession?.(event.sessionId) === false) return
         const namespace = this.resolveNamespace(event)
         const enrichedEvent = namespace ? { ...event, namespace } : event
 
