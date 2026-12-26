@@ -111,6 +111,30 @@ describe('getLiveToolWork', () => {
         store.close()
     })
 
+    it('ends interrupted tool work at ready even when another command returns late', () => {
+        const store = makeStore()
+        try {
+            const { id } = makeSession(store, 'codex-interrupted')
+            const event = (type: string) => ({ role: 'agent', content: { type: 'event', data: { type } } })
+            store.messages.addMessage(id, toolCallContent('slow', { name: 'CodexBash' }))
+            store.messages.addMessage(id, toolCallContent('interrupted', { name: 'CodexBash' }))
+            store.messages.addMessage(id, event('message'))
+            expect(store.messages.getLiveToolWork(id)).toBe(true)
+
+            store.messages.addMessage(id, event('ready'))
+            store.messages.addMessage(id, toolCallResultContent('slow', 'done'))
+            expect(store.messages.getLiveToolWork(id)).toBe(false)
+
+            // A later autonomous round can start without a new human prompt.
+            store.messages.addMessage(id, toolCallContent('next'))
+            expect(store.messages.getLiveToolWork(id)).toBe(true)
+            store.messages.addMessage(id, toolCallResultContent('next', 'done'))
+            expect(store.messages.getLiveToolWork(id)).toBe(false)
+        } finally {
+            store.close()
+        }
+    })
+
     it('closes every call at a human turn for ACP sessions', () => {
         const store = makeStore()
         const session = makeSession(store, 'live-work-acp-user-turn')

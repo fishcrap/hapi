@@ -76,6 +76,33 @@ describe('sync engine derived tool work sweep', () => {
         }
     })
 
+    it('clears the spinner on ready and when a running job takes over the progress display', () => {
+        const store = new Store(':memory:')
+        const { engine, events } = createEngine(store)
+        try {
+            const { id } = engine.getOrCreateSession(
+                'codex-interrupted', { path: '/tmp/project', host: 'localhost', flavor: 'codex' }, null, 'default'
+            )
+            engine.handleSessionAlive({ sid: id, time: Date.now(), thinking: false })
+            store.messages.addMessage(id, acpToolCall('interrupted'))
+            tick(engine)
+            store.messages.addMessage(id, { role: 'agent', content: { type: 'event', data: { type: 'ready' } } })
+            tick(engine)
+            expect(derivedWorkPatches(events, id)).toEqual([true, false])
+
+            store.messages.addMessage(id, acpToolCall('next'))
+            tick(engine)
+            engine.upsertSessionJob(id, 'batch', { label: 'Batch', status: 'running' })
+            tick(engine)
+            tick(engine)
+            expect(derivedWorkPatches(events, id)).toEqual([true, false, true, false])
+            expect(engine.getPrimaryAttachedJobsBySessionIds([id]).get(id)?.status).toBe('running')
+        } finally {
+            engine.stop()
+            store.close()
+        }
+    })
+
     it('skips thinking sessions and clears a stale flag once the session turns ineligible', () => {
         const store = new Store(':memory:')
         const { engine } = createEngine(store)

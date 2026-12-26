@@ -3168,8 +3168,8 @@ export class SyncEngine {
         // job already renders work; the sweep must not double-report.
         const primaryJobs = this.getPrimaryAttachedJobsBySessionIds(candidates.map((session) => session.id))
         for (const session of candidates) {
-            if ((primaryJobs.get(session.id) ?? null) !== null) continue
-            this.sessionCache.noteDerivedWork(session.id, this.store.messages.getLiveToolWork(session.id))
+            const hasJob = primaryJobs.get(session.id) != null
+            this.sessionCache.noteDerivedWork(session.id, !hasJob && this.store.messages.getLiveToolWork(session.id))
         }
     }
 

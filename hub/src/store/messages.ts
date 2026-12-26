@@ -672,10 +672,10 @@ function isTerminalToolCallRow(value: unknown): boolean {
  *  settled — the transcript-derived "the agent is demonstrably working"
  *  signal for the hub's work-scoped liveness sweep.
  *
- *  Scans the same bounded tail window as `findLiveToolCallRow` and shares its
- *  liveness contract (which the toolCallRowCache also keys on): a settled
- *  call is closed by a later result row, and every live call of the session
- *  is closed by a later human turn. Walking newest-first:
+ *  Scans the same bounded tail window as `findLiveToolCallRow`. For liveness,
+ *  a CLI ready event ends the previous turn even when an interrupted tool
+ *  never sent a result. This does not change how late tool updates merge
+ *  into their original transcript rows. Walking newest-first:
  *
  *  - ACP flavors: an unsettled, non-terminal `tool-call` row means open work.
  *  - Claude passthrough: an assistant `tool_use` block with no later user
@@ -697,9 +697,12 @@ export function getLiveToolWork(db: Database, sessionId: string): boolean {
     const settledClaudeToolUseIds = new Set<string>()
     for (const row of rows) {
         const decoded = decodeMessageContent(row.content)
-        // A human turn (web prompt, native user row) starts a new round and
-        // closes every tool call older than it — stop, nothing is open.
-        if (isUserMessageRow(decoded)) return false
+        // Only calls newer than the latest prompt or turn end can still
+        // indicate work. A late result for a different call can follow ready.
+        const record = unwrapRoleWrappedRecordEnvelope(decoded)
+        if (record?.role === 'user') return false
+        if (record?.role === 'agent' && isRecord(record.content) && record.content.type === 'event'
+            && isRecord(record.content.data) && record.content.data.type === 'ready') return false
 
         const claudeData = claudeOutputData(decoded)
         if (claudeData !== null) {
